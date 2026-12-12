@@ -570,6 +570,38 @@ async function getCachedContractsFor(sendAndWait, symbol, kv = null) {
   return available;
 }
 
+async function getCachedContractsFor(sendAndWait, symbol, kv = null) {
+  const cacheKey = `SPEC_${symbol}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (kv) {
+    const cached = await getJson(kv, cacheKey, null);
+    if (cached && Array.isArray(cached.available) && nowSec - Number(cached.ts || 0) < 86400) {
+      return cached.available;
+    }
+  }
+
+  let available = [];
+  try {
+    const contractsRes = await sendAndWait({ contracts_for: symbol });
+    available = contractsRes.contracts_for?.available || [];
+  } catch {
+    available = [];
+  }
+  if (!available.length) {
+    try {
+      const pubRes = await openPublicWsBatch([{ contracts_for: symbol }]);
+      available = pubRes[0]?.contracts_for?.available || [];
+    } catch {
+      available = [];
+    }
+  }
+
+  if (kv && available.length) {
+    await putJson(kv, cacheKey, { ts: nowSec, available });
+  }
+  return available;
+}
+
 async function executeDerivEdge(derivToken, derivAppId, sig, params, kv = null) {
   return runDerivOtpSession(derivToken, derivAppId, kv, async (sendAndWait) => {
     const balRes = await sendAndWait({ balance: 1 });
@@ -1531,6 +1563,33 @@ async function handleMessage(message, env, requestUrl = '') {
         reply_markup: origin
           ? { inline_keyboard: [[{ text: 'Open Live Visual Dashboard', url: dashUrl }]] }
           : undefined,
+      });
+      return;
+    }
+
+    if (text === '/precision') {
+      const params = await getJson(kv, 'params', { ...DEFAULT_PARAMS });
+      Object.assign(params, {
+        risk_pct: '3.50',
+        max_open_trades: '3',
+        max_total_exposure_pct: '10.50',
+        max_daily_loss_pct: '7.50',
+        early_cut_loss_pct: '45',
+        breakeven_lock_rr: '1.0',
+        profit_harvest_rr: '1.8',
+        min_confidence: '84',
+        min_adx: '26',
+        auto_execute: 'true',
+      });
+      await putJson(kv, 'params', params);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: [
+          'HEDGE-FUND PRECISION PROFILE ACTIVATED:',
+          '• Risk/Trade: 3.50% (Max Portfolio Exposure: 10.50% across 3 slots)',
+          '• Sniper Filter: AI Confidence >= 84% | ADX >= 26',
+          '• Execution Shield: -45% Early Loss-Cut | +1.0R Breakeven Ratchet | +1.8R Profit Harvest',
+        ].join('\n'),
       });
       return;
     }
