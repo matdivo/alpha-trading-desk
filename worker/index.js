@@ -9,13 +9,13 @@ const DEFAULT_PARAMS = {
   gemini_model: 'gemini-2.5-flash',
   ema_fast: '50',
   ema_slow: '200',
-  rsi_long_max: '40',
-  rsi_short_min: '60',
+  rsi_long_max: '42',
+  rsi_short_min: '58',
   deriv_multiplier: '50',
 };
 
 const ANALYST_SYSTEM =
-  'You are an institutional quantitative market-structure analyst for Binance Crypto Futures, Deriv Synthetic/Forex Multipliers, and Prop Firm MT5 markets. Analyze ONLY the verified indicator telemetry provided. NEVER invent prices. Default to NO_TRADE if RSI is neutral (41-59) or price is chopping across ema_slow. LONG: entry near last_close, stop_loss = 1.3x to 2.1x atr14 below entry, take_profit >= 2.4x stop distance above entry. SHORT: entry near last_close, stop_loss = 1.3x to 2.1x atr14 above entry, take_profit >= 2.4x stop distance below entry. Return ONLY raw JSON.';
+  'You are an institutional quantitative market-structure analyst for Binance Crypto Futures, Deriv Synthetic/Forex Multipliers, and Prop Firm MT5 markets. Analyze ONLY the verified indicator telemetry provided. NEVER invent prices. Default to NO_TRADE if RSI is neutral (43-57) or ema_fast opposes ema_slow. LONG: requires last_close > ema_slow and ema_fast >= ema_slow; entry near last_close, stop_loss = 1.3x to 2.1x atr14 below entry, take_profit >= 2.4x stop distance above entry. SHORT: requires last_close < ema_slow and ema_fast <= ema_slow; entry near last_close, stop_loss = 1.3x to 2.1x atr14 above entry, take_profit >= 2.4x stop distance below entry. Return ONLY raw JSON.';
 
 const RISK_OFFICER_SYSTEM =
   'You are an adversarial Risk Officer protecting both personal compounding accounts and strict Prop Firm drawdown rules. VETO any proposal if: (1) Reward-to-Risk ratio < min_rr; (2) Stop distance is < 1.0x atr14 or > 2.4x atr14; (3) Direction opposes ema_slow trend (LONG requires last_close > ema_slow; SHORT requires last_close < ema_slow); (4) Chasing exhaustion (LONG with rsi14 > 68 or SHORT with rsi14 < 32). Output ONLY raw JSON.';
@@ -36,6 +36,14 @@ async function tgApi(token, method, body) {
     body: JSON.stringify(body),
   });
   return res.json();
+}
+
+function normalizeRepo(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
 }
 
 function extractJson(text) {
@@ -59,7 +67,10 @@ async function callGemini(geminiKey, modelName, systemPrompt, userPrompt) {
     }
   );
   const data = await res.json();
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
+  if (!res.ok) {
+    const msg = data.error?.message || JSON.stringify(data).slice(0, 200);
+    throw new Error(`Gemini HTTP ${res.status}: ${msg}`);
+  }
   return extractJson(data.candidates?.[0]?.content?.parts?.[0]?.text || '');
 }
 
@@ -127,7 +138,8 @@ async function evaluateSetup(snapshot, params, geminiKey, claudeKey) {
   };
 }
 
-async function dispatchGitHub(ghPat, ghRepo, mode, payload) {
+async function dispatchGitHub(ghPat, rawRepo, mode, payload) {
+  const ghRepo = normalizeRepo(rawRepo);
   const res = await fetch(
     `https://api.github.com/repos/${ghRepo}/actions/workflows/trade_runner.yml/dispatches`,
     {
@@ -147,7 +159,7 @@ async function dispatchGitHub(ghPat, ghRepo, mode, payload) {
   );
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`GitHub Dispatch HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    throw new Error(`GitHub Dispatch HTTP ${res.status} (${ghRepo}): ${errText.slice(0, 220)}`);
   }
 }
 
@@ -158,243 +170,263 @@ async function handleMessage(message, env) {
   const token = env.TG_BOT_TOKEN;
   const kv = env.DESK_KV;
 
-  if (text === '/start' || text === '/help') {
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: [
-        'BINANCE + DERIV + PROP FIRM CLOUD DESK',
-        '',
-        '/setkey <NAME> <VAL> — GEMINI_KEY, CLAUDE_KEY, GH_PAT, GH_REPO',
-        '/setparam <PARAM> <VAL> — risk_pct, prop_risk_pct, min_rr, min_confidence, sweep_ratio, auto_execute',
-        '/params — View live settings',
-        '/addaccount <KEY> <binance|deriv|propfirm> <HWM>',
-        '/toggleaccount <KEY> <1|0> — Enable or pause an account',
-        '/accounts — List accounts & High-Water Marks',
-        '/updatehwm <KEY> <NEW_HWM> <SWEPT_ADD>',
-        '/scan — Scan Binance, Deriv & Prop Firm markets now',
-        '/sweep — Run 50/50 High-Water Mark profit sweep',
-        '/trades — View recent signals',
-        '/kill — EMERGENCY FLATTEN all positions across all 3 brokers',
-      ].join('\n'),
-    });
-    return;
-  }
-
-  if (text.startsWith('/setkey ')) {
-    const [, k, ...v] = text.split(/\s+/);
-    if (!k || !v.length) return;
-    const secrets = await getJson(kv, 'secrets', {});
-    secrets[k.toUpperCase()] = v.join(' ');
-    await putJson(kv, 'secrets', secrets);
-    await tgApi(token, 'sendMessage', { chat_id: chatId, text: `Saved ${k.toUpperCase()}.` });
-    return;
-  }
-
-  if (text.startsWith('/setparam ')) {
-    const [, p, val] = text.split(/\s+/);
-    if (!p || val === undefined) return;
-    const params = await getJson(kv, 'params', { ...DEFAULT_PARAMS });
-    params[p.toLowerCase()] = String(val);
-    await putJson(kv, 'params', params);
-    await tgApi(token, 'sendMessage', { chat_id: chatId, text: `Updated ${p.toLowerCase()} = ${val}` });
-    return;
-  }
-
-  if (text === '/params') {
-    const saved = await getJson(kv, 'params', {});
-    const merged = { ...DEFAULT_PARAMS, ...saved };
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: 'LIVE PARAMETERS:\n' + Object.entries(merged).map(([k, v]) => `${k}: ${v}`).join('\n'),
-    });
-    return;
-  }
-
-  if (text.startsWith('/addaccount ')) {
-    const [, acctKey, assetClass, hwmStr] = text.split(/\s+/);
-    const hwm = Number(hwmStr);
-    if (!acctKey || !assetClass || Number.isNaN(hwm)) return;
-    const accounts = await getJson(kv, 'accounts', {});
-    const key = acctKey.toUpperCase();
-    accounts[key] = {
-      accountKey: key,
-      assetClass: assetClass.toLowerCase(),
-      highWaterMark: hwm,
-      totalSwept: accounts[key]?.totalSwept || 0,
-      active: 1,
-    };
-    await putJson(kv, 'accounts', accounts);
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `Registered ${key} (${assetClass.toLowerCase()}) | HWM: $${hwm.toFixed(2)}`,
-    });
-    return;
-  }
-
-  if (text.startsWith('/toggleaccount ')) {
-    const [, acctKey, flagStr] = text.split(/\s+/);
-    if (!acctKey) return;
-    const accounts = await getJson(kv, 'accounts', {});
-    const key = acctKey.toUpperCase();
-    if (!accounts[key]) return;
-    accounts[key].active = Number(flagStr) === 1 ? 1 : 0;
-    await putJson(kv, 'accounts', accounts);
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `Account ${key} set to ${accounts[key].active === 1 ? 'ACTIVE' : 'PAUSED'}.`,
-    });
-    return;
-  }
-
-  if (text === '/accounts') {
-    const accounts = Object.values(await getJson(kv, 'accounts', {}));
-    if (!accounts.length) {
-      await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'No accounts registered yet.' });
-      return;
-    }
-    const list = accounts
-      .map(
-        (a) =>
-          `${a.active ? '[ON]' : '[OFF]'} ${a.accountKey} [${a.assetClass}] | HWM: $${a.highWaterMark.toFixed(2)} | Swept: $${a.totalSwept.toFixed(2)}`
-      )
-      .join('\n');
-    await tgApi(token, 'sendMessage', { chat_id: chatId, text: list });
-    return;
-  }
-
-  if (text.startsWith('/updatehwm ')) {
-    const [, acctKey, newHwm, sweptAdd] = text.split(/\s+/);
-    const accounts = await getJson(kv, 'accounts', {});
-    const key = acctKey?.toUpperCase();
-    if (!key || !accounts[key]) return;
-    accounts[key].highWaterMark = Number(newHwm);
-    accounts[key].totalSwept += Number(sweptAdd || 0);
-    await putJson(kv, 'accounts', accounts);
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `Locked ${key} HWM -> $${Number(newHwm).toFixed(2)}`,
-    });
-    return;
-  }
-
-  if (text === '/trades') {
-    const signals = await getJson(kv, 'signals', []);
-    if (!signals.length) {
-      await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'No signals logged yet.' });
-      return;
-    }
-    const recent = signals.slice(-6).reverse();
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: recent
-        .map((r) => `#${r.id} [${r.status.toUpperCase()}] ${r.symbol} ${r.direction} @ ${r.entryPrice}`)
-        .join('\n'),
-    });
-    return;
-  }
-
-  if (text === '/scan' || text === '/sweep' || text === '/kill') {
-    const modeMap = { '/scan': 'scan_now', '/sweep': 'sweep_profits', '/kill': 'kill_all' };
-    const secrets = await getJson(kv, 'secrets', {});
-    if (!secrets.GH_PAT || !secrets.GH_REPO) {
+  try {
+    if (text === '/start' || text === '/help') {
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: 'Missing GH_PAT or GH_REPO. Run /setkey GH_PAT <token> and /setkey GH_REPO matdivo/alpha-trading-desk',
+        text: [
+          'BINANCE + DERIV + PROP FIRM CLOUD DESK',
+          '',
+          '/setkey <NAME> <VAL> — GEMINI_KEY, CLAUDE_KEY, GH_PAT, GH_REPO',
+          '/setparam <PARAM> <VAL> — risk_pct, prop_risk_pct, min_rr, min_confidence, sweep_ratio, auto_execute',
+          '/params — View live settings',
+          '/addaccount <KEY> <binance|deriv|propfirm> <HWM>',
+          '/toggleaccount <KEY> <1|0> — Enable or pause an account',
+          '/accounts — List accounts & High-Water Marks',
+          '/updatehwm <KEY> <NEW_HWM> <SWEPT_ADD>',
+          '/scan — Scan Binance, Deriv & Prop Firm markets now',
+          '/sweep — Run 50/50 High-Water Mark profit sweep',
+          '/trades — View recent signals',
+          '/kill — EMERGENCY FLATTEN all positions across all 3 brokers',
+        ].join('\n'),
       });
       return;
     }
-    const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
-    const activeAccts = Object.values(await getJson(kv, 'accounts', {})).filter((a) => a.active === 1);
-    await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, modeMap[text], {
-      chatId,
-      params,
-      accounts: activeAccts,
-    });
-    await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `Dispatched [${modeMap[text]}] to GitHub Actions cloud worker.`,
-    });
-    return;
-  }
 
-  if (text.startsWith('/eval ')) {
-    const sent = await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'Auditing setup with Gemini AI...' });
-    const statusMsgId = sent.result?.message_id;
-    try {
-      const snapshot = JSON.parse(text.slice(6));
+    if (text.startsWith('/setkey ')) {
+      const [, k, ...v] = text.split(/\s+/);
+      if (!k || !v.length) return;
+      const keyName = k.toUpperCase();
+      let val = v.join(' ').trim();
+      if (keyName === 'GH_REPO') val = normalizeRepo(val);
+      if (keyName === 'GEMINI_KEY' && !val.startsWith('AIza')) {
+        await tgApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text: 'WARNING: Google AI Studio keys start with "AIzaSy...". Keys starting with "AQ." are Google Cloud keys and will fail. Get a free AIzaSy key at https://aistudio.google.com/apikey',
+        });
+        return;
+      }
       const secrets = await getJson(kv, 'secrets', {});
-      if (!secrets.GEMINI_KEY) throw new Error('Missing GEMINI_KEY. Set with /setkey GEMINI_KEY <key>');
+      secrets[keyName] = val;
+      await putJson(kv, 'secrets', secrets);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: keyName === 'GH_REPO' ? `Saved GH_REPO = ${val}` : `Saved ${keyName}.`,
+      });
+      return;
+    }
+
+    if (text.startsWith('/setparam ')) {
+      const [, p, val] = text.split(/\s+/);
+      if (!p || val === undefined) return;
+      const params = await getJson(kv, 'params', { ...DEFAULT_PARAMS });
+      params[p.toLowerCase()] = String(val);
+      await putJson(kv, 'params', params);
+      await tgApi(token, 'sendMessage', { chat_id: chatId, text: `Updated ${p.toLowerCase()} = ${val}` });
+      return;
+    }
+
+    if (text === '/params') {
+      const saved = await getJson(kv, 'params', {});
+      const merged = { ...DEFAULT_PARAMS, ...saved };
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: 'LIVE PARAMETERS:\n' + Object.entries(merged).map(([k, v]) => `${k}: ${v}`).join('\n'),
+      });
+      return;
+    }
+
+    if (text.startsWith('/addaccount ')) {
+      const [, acctKey, assetClass, hwmStr] = text.split(/\s+/);
+      const hwm = Number(hwmStr);
+      if (!acctKey || !assetClass || Number.isNaN(hwm)) return;
+      const accounts = await getJson(kv, 'accounts', {});
+      const key = acctKey.toUpperCase();
+      accounts[key] = {
+        accountKey: key,
+        assetClass: assetClass.toLowerCase(),
+        highWaterMark: hwm,
+        totalSwept: accounts[key]?.totalSwept || 0,
+        active: 1,
+      };
+      await putJson(kv, 'accounts', accounts);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: `Registered ${key} (${assetClass.toLowerCase()}) | HWM: $${hwm.toFixed(2)}`,
+      });
+      return;
+    }
+
+    if (text.startsWith('/toggleaccount ')) {
+      const [, acctKey, flagStr] = text.split(/\s+/);
+      if (!acctKey) return;
+      const accounts = await getJson(kv, 'accounts', {});
+      const key = acctKey.toUpperCase();
+      if (!accounts[key]) return;
+      accounts[key].active = Number(flagStr) === 1 ? 1 : 0;
+      await putJson(kv, 'accounts', accounts);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: `Account ${key} set to ${accounts[key].active === 1 ? 'ACTIVE' : 'PAUSED'}.`,
+      });
+      return;
+    }
+
+    if (text === '/accounts') {
+      const accounts = Object.values(await getJson(kv, 'accounts', {}));
+      if (!accounts.length) {
+        await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'No accounts registered yet.' });
+        return;
+      }
+      const list = accounts
+        .map(
+          (a) =>
+            `${a.active ? '[ON]' : '[OFF]'} ${a.accountKey} [${a.assetClass}] | HWM: $${a.highWaterMark.toFixed(2)} | Swept: $${a.totalSwept.toFixed(2)}`
+        )
+        .join('\n');
+      await tgApi(token, 'sendMessage', { chat_id: chatId, text: list });
+      return;
+    }
+
+    if (text.startsWith('/updatehwm ')) {
+      const [, acctKey, newHwm, sweptAdd] = text.split(/\s+/);
+      const accounts = await getJson(kv, 'accounts', {});
+      const key = acctKey?.toUpperCase();
+      if (!key || !accounts[key]) return;
+      accounts[key].highWaterMark = Number(newHwm);
+      accounts[key].totalSwept += Number(sweptAdd || 0);
+      await putJson(kv, 'accounts', accounts);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: `Locked ${key} HWM -> $${Number(newHwm).toFixed(2)}`,
+      });
+      return;
+    }
+
+    if (text === '/trades') {
+      const signals = await getJson(kv, 'signals', []);
+      if (!signals.length) {
+        await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'No signals logged yet.' });
+        return;
+      }
+      const recent = signals.slice(-6).reverse();
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: recent
+          .map((r) => `#${r.id} [${r.status.toUpperCase()}] ${r.symbol} ${r.direction} @ ${r.entryPrice}`)
+          .join('\n'),
+      });
+      return;
+    }
+
+    if (text === '/scan' || text === '/sweep' || text === '/kill') {
+      const modeMap = { '/scan': 'scan_now', '/sweep': 'sweep_profits', '/kill': 'kill_all' };
+      const secrets = await getJson(kv, 'secrets', {});
+      if (!secrets.GH_PAT || !secrets.GH_REPO) {
+        await tgApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Missing GH_PAT or GH_REPO. Run /setkey GH_PAT <token> and /setkey GH_REPO matdivo/alpha-trading-desk',
+        });
+        return;
+      }
       const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
       const activeAccts = Object.values(await getJson(kv, 'accounts', {})).filter((a) => a.active === 1);
-
-      const decision = await evaluateSetup(snapshot, params, secrets.GEMINI_KEY, secrets.CLAUDE_KEY);
-      if (!decision.approved) {
-        await tgApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: statusMsgId,
-          text: `FILTERED:\n${decision.reason}`,
-        });
-        return;
-      }
-
-      const signals = await getJson(kv, 'signals', []);
-      const saved = {
-        id: signals.length + 1,
-        assetClass: snapshot.asset_class,
-        symbol: snapshot.symbol,
-        direction: decision.direction,
-        entryPrice: decision.entry,
-        stopLoss: decision.stopLoss,
-        takeProfit: decision.takeProfit,
-        riskPct: decision.riskPct,
-        reasoning: decision.reasoning,
-        status: params.auto_execute === 'true' ? 'executing' : 'pending',
-        createdAt: Math.floor(Date.now() / 1000),
-      };
-      signals.push(saved);
-      await putJson(kv, 'signals', signals);
-
-      if (params.auto_execute === 'true') {
-        await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, 'execute_multi', {
-          chatId,
-          signal: saved,
-          params,
-          accounts: activeAccts,
-        });
-        await tgApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: statusMsgId,
-          text: `AUTO-EXECUTING #${saved.id}: ${saved.symbol} ${saved.direction}\n${saved.reasoning}`,
-        });
-        return;
-      }
-
-      await tgApi(token, 'editMessageText', {
-        chat_id: chatId,
-        message_id: statusMsgId,
-        text: [
-          `SIGNAL #${saved.id} APPROVED (${saved.assetClass.toUpperCase()})`,
-          `${saved.symbol} ${saved.direction} | Risk: ${saved.riskPct}%`,
-          `Entry: ${saved.entryPrice} | SL: ${saved.stopLoss} | TP: ${saved.takeProfit}`,
-          ``,
-          saved.reasoning,
-        ].join('\n'),
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: 'Execute Across Accounts', callback_data: `exec:${saved.id}` },
-              { text: 'Reject', callback_data: `rej:${saved.id}` },
-            ],
-          ],
-        },
+      await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, modeMap[text], {
+        chatId,
+        params,
+        accounts: activeAccts,
       });
-    } catch (err) {
-      await tgApi(token, 'editMessageText', {
+      await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        message_id: statusMsgId,
-        text: `Eval error: ${err.message}`,
+        text: `Dispatched [${modeMap[text]}] to GitHub Actions (${normalizeRepo(secrets.GH_REPO)}).`,
       });
+      return;
     }
+
+    if (text.startsWith('/eval ')) {
+      const sent = await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'Auditing setup with Gemini AI...' });
+      const statusMsgId = sent.result?.message_id;
+      try {
+        const snapshot = JSON.parse(text.slice(6));
+        const secrets = await getJson(kv, 'secrets', {});
+        if (!secrets.GEMINI_KEY) throw new Error('Missing GEMINI_KEY. Set with /setkey GEMINI_KEY AIzaSy...');
+        const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+        const activeAccts = Object.values(await getJson(kv, 'accounts', {})).filter((a) => a.active === 1);
+
+        const decision = await evaluateSetup(snapshot, params, secrets.GEMINI_KEY, secrets.CLAUDE_KEY);
+        if (!decision.approved) {
+          await tgApi(token, 'editMessageText', {
+            chat_id: chatId,
+            message_id: statusMsgId,
+            text: `FILTERED:\n${decision.reason}`,
+          });
+          return;
+        }
+
+        const signals = await getJson(kv, 'signals', []);
+        const saved = {
+          id: signals.length + 1,
+          assetClass: snapshot.asset_class,
+          symbol: snapshot.symbol,
+          direction: decision.direction,
+          entryPrice: decision.entry,
+          stopLoss: decision.stopLoss,
+          takeProfit: decision.takeProfit,
+          riskPct: decision.riskPct,
+          reasoning: decision.reasoning,
+          status: params.auto_execute === 'true' ? 'executing' : 'pending',
+          createdAt: Math.floor(Date.now() / 1000),
+        };
+        signals.push(saved);
+        await putJson(kv, 'signals', signals);
+
+        if (params.auto_execute === 'true') {
+          await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, 'execute_multi', {
+            chatId,
+            signal: saved,
+            params,
+            accounts: activeAccts,
+          });
+          await tgApi(token, 'editMessageText', {
+            chat_id: chatId,
+            message_id: statusMsgId,
+            text: `AUTO-EXECUTING #${saved.id}: ${saved.symbol} ${saved.direction}\n${saved.reasoning}`,
+          });
+          return;
+        }
+
+        await tgApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: statusMsgId,
+          text: [
+            `SIGNAL #${saved.id} APPROVED (${saved.assetClass.toUpperCase()})`,
+            `${saved.symbol} ${saved.direction} | Risk: ${saved.riskPct}%`,
+            `Entry: ${saved.entryPrice} | SL: ${saved.stopLoss} | TP: ${saved.takeProfit}`,
+            ``,
+            saved.reasoning,
+          ].join('\n'),
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: 'Execute Across Accounts', callback_data: `exec:${saved.id}` },
+                { text: 'Reject', callback_data: `rej:${saved.id}` },
+              ],
+            ],
+          },
+        });
+      } catch (err) {
+        await tgApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: statusMsgId,
+          text: `Eval error: ${err.message}`,
+        });
+      }
+    }
+  } catch (topErr) {
+    await tgApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `COMMAND ERROR: ${topErr.message}`,
+    });
   }
 }
 

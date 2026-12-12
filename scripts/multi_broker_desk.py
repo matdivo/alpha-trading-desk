@@ -91,8 +91,7 @@ def get_valid_deriv_multiplier(token: str, symbol: str, desired_mult: int) -> in
             return min(valid_list, key=lambda x: abs(x - desired_mult))
     except Exception:
         pass
-    # Safe defaults by Deriv asset class
-    if symbol.startswith("R_"):
+    if symbol.startswith("R_") or symbol.startswith("1HZ"):
         return 80
     if symbol.startswith("cry"):
         return 20
@@ -100,12 +99,11 @@ def get_valid_deriv_multiplier(token: str, symbol: str, desired_mult: int) -> in
 
 
 def scan_markets(chat_id: str, params: dict):
-    rsi_long = float(params.get("rsi_long_max", 40))
-    rsi_short = float(params.get("rsi_short_min", 60))
+    rsi_long = float(params.get("rsi_long_max", 42))
+    rsi_short = float(params.get("rsi_short_min", 58))
     active_types = {cfg.get("type") for cfg in CREDS_MAP.values()}
     candidates = []
 
-    # 1. Binance USDS-M Futures (only when configured)
     if "binance" in active_types:
         try:
             bn = ccxt.binanceusdm({"enableRateLimit": True})
@@ -116,11 +114,10 @@ def scan_markets(chat_id: str, params: dict):
         except Exception as e:
             send_tg(chat_id, f"Binance scan warning: {e}")
 
-    # 2. Deriv Multi-Asset (Synthetics, Crypto, Gold, Forex)
     if "deriv" in active_types or not active_types:
         try:
             ws = create_connection(DERIV_WS_URL, timeout=15)
-            deriv_symbols = ["R_75", "R_100", "cryBTCUSD", "frxXAUUSD", "frxEURUSD"]
+            deriv_symbols = ["R_75", "R_100", "1HZ75V", "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD"]
             for sym in deriv_symbols:
                 ws.send(json.dumps({
                     "ticks_history": sym,
@@ -139,7 +136,6 @@ def scan_markets(chat_id: str, params: dict):
         except Exception as e:
             send_tg(chat_id, f"Deriv scan warning: {e}")
 
-    # 3. Prop Firm MT5 via MetaApi (only when configured)
     prop_cfg = next((c for c in CREDS_MAP.values() if c.get("type") == "propfirm"), None)
     if prop_cfg:
         try:
@@ -162,15 +158,27 @@ def scan_markets(chat_id: str, params: dict):
 
     triggered = 0
     for asset_class, symbol, ind in candidates:
-        bullish = ind["last_close"] > ind["ema_slow"] and ind["rsi14"] <= rsi_long
-        bearish = ind["last_close"] < ind["ema_slow"] and ind["rsi14"] >= rsi_short
+        bullish = (
+            ind["last_close"] > ind["ema_slow"]
+            and ind["ema_fast"] >= ind["ema_slow"]
+            and ind["rsi14"] <= rsi_long
+        )
+        bearish = (
+            ind["last_close"] < ind["ema_slow"]
+            and ind["ema_fast"] <= ind["ema_slow"]
+            and ind["rsi14"] >= rsi_short
+        )
         if bullish or bearish:
             triggered += 1
             snap = {"asset_class": asset_class, "symbol": symbol, "timeframe": "1H", **ind}
             send_tg(chat_id, f"SETUP DETECTED ({asset_class.upper()} - {symbol}):\n/eval {json.dumps(snap)}")
 
     if triggered == 0:
-        send_tg(chat_id, f"1H Scan Complete ({len(candidates)} markets checked): No EMA/RSI setups triggered.")
+        summary = ", ".join(f"{s} (RSI {i['rsi14']})" for _, s, i in candidates[:5])
+        send_tg(
+            chat_id,
+            f"1H Scan Complete ({len(candidates)} markets checked): No EMA/RSI pullback setups right now.\nSample: {summary}",
+        )
 
 
 def execute_across_accounts(sig: dict, registered_accounts: list, params: dict) -> list[str]:
@@ -212,8 +220,12 @@ def execute_across_accounts(sig: dict, registered_accounts: list, params: dict) 
                 desired_mult = int(params.get("deriv_multiplier", 50))
                 mult = get_valid_deriv_multiplier(cfg["token"], sig["symbol"], desired_mult)
                 contract_type = "MULTUP" if sig["direction"] == "LONG" else "MULTDOWN"
-                sl_dollars = round(stake * 0.90, 2)
-                tp_dollars = round(stake * float(params.get("min_rr", 2.4)), 2)
+
+                entry = float(sig["entryPrice"])
+                stop_pct = abs(entry - float(sig["stopLoss"])) / entry if entry > 0 else 0.01
+                tp_pct = abs(float(sig["takeProfit"]) - entry) / entry if entry > 0 else 0.025
+                sl_dollars = round(min(stake * 0.95, max(1.0, stake * stop_pct * mult)), 2)
+                tp_dollars = round(max(sl_dollars * float(params.get("min_rr", 2.4)), stake * tp_pct * mult), 2)
 
                 buy_res = deriv_rpc(cfg["token"], {
                     "buy": 1,
