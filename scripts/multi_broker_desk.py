@@ -9,7 +9,6 @@ import websocket
 
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 DEFAULT_CHAT_ID = os.environ["DEFAULT_CHAT_ID"]
-CREDS_MAP = json.loads(os.environ.get("ACCOUNTS_CREDENTIALS_JSON", "{}"))
 
 DERIV_WS_URLS = [
     "wss://api-core.deriv.com/options/v1/ws/public",
@@ -17,14 +16,16 @@ DERIV_WS_URLS = [
 ]
 
 PILLARS = {
-    "SYNTHETICS": ["R_10", "R_25", "R_50", "R_75", "R_100", "1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V", "JD50", "JD75"],
+    "SYNTHETICS": ["R_10", "R_25", "R_50", "R_75", "R_100", "1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V", "JD50", "JD75", "stpRNG"],
+    "CRASH_BOOM": ["BOOM300N", "BOOM500", "BOOM1000", "CRASH300N", "CRASH500", "CRASH1000"],
     "CRYPTO": ["cryBTCUSD", "cryETHUSD"],
-    "FOREX": ["frxEURUSD", "frxGBPUSD", "frxUSDJPY", "frxAUDUSD", "frxUSDCAD"],
-    "COMMODITIES": ["frxXAUUSD", "frxXAGUSD"],
+    "FOREX": ["frxEURUSD", "frxGBPUSD", "frxUSDJPY", "frxAUDUSD", "frxUSDCAD", "frxUSDCHF", "frxNZDUSD", "frxEURJPY", "frxGBPJPY"],
+    "COMMODITIES": ["frxXAUUSD", "frxXAGUSD", "frxXPTUSD", "frxXPDUSD"],
+    "INDICES": ["OTC_SPC", "OTC_NDX", "OTC_DJI", "OTC_FTSE", "OTC_GDAXI", "OTC_N225"],
 }
 
 
-def is_forex_open_utc() -> bool:
+def is_weekday_markets_open() -> bool:
     now = datetime.datetime.now(datetime.timezone.utc)
     wd = now.weekday()
     if wd == 5:
@@ -117,12 +118,14 @@ def compute_indicators(df: pd.DataFrame, params: dict) -> dict:
 
 
 def run_deriv_regime_audit(chat_id: str, params: dict):
-    fx_open = is_forex_open_utc()
-    active_pillars = ["SYNTHETICS", "CRYPTO"] + (["FOREX", "COMMODITIES"] if fx_open else [])
+    weekday_open = is_weekday_markets_open()
+    active_pillars = ["SYNTHETICS", "CRASH_BOOM", "CRYPTO"] + (
+        ["FOREX", "COMMODITIES", "INDICES"] if weekday_open else []
+    )
     all_syms = [s for p in active_pillars for s in PILLARS[p]]
 
     candles_map = fetch_deriv_candles_batch(all_syms, granularity=3600, count=250)
-    lines = [f"DERIV 4-PILLAR REGIME AUDIT ({len(candles_map)} markets | FX: {'OPEN' if fx_open else 'WEEKEND-24/7'}):"]
+    lines = [f"DERIV 6-PILLAR REGIME AUDIT ({len(candles_map)} markets | Mode: {'WEEKDAY FULL' if weekday_open else 'WEEKEND 24/7'}):"]
 
     for pillar in active_pillars:
         pillar_rows = []
@@ -138,7 +141,7 @@ def run_deriv_regime_audit(chat_id: str, params: dict):
         pillar_rows.sort(key=lambda x: x[0], reverse=True)
         if pillar_rows:
             lines.append(f"\n[{pillar}]")
-            lines.extend(row[1] for row in pillar_rows[:4])
+            lines.extend(row[1] for row in pillar_rows[:3])
 
     send_tg(chat_id, "\n".join(lines))
 
