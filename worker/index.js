@@ -184,7 +184,14 @@ async function openPublicWsBatch(requestsList) {
   throw lastErr || new Error('All Deriv public endpoints failed.');
 }
 
-async function getDerivOtpHttpUrl(derivToken, derivAppId) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function getDerivDemoAccountId(derivToken, derivAppId, kv = null) {
+  if (kv) {
+    const cachedId = await kv.get('DERIV_DEMO_ACCT_ID');
+    if (cachedId) return cachedId;
+  }
+
   const authHeaders = { Authorization: `Bearer ${derivToken}` };
   if (derivAppId) authHeaders['Deriv-App-ID'] = String(derivAppId).trim();
 
@@ -224,6 +231,14 @@ async function getDerivOtpHttpUrl(derivToken, derivAppId) {
 
   const accountId = demoAcct?.account_id || demoAcct?.id;
   if (!accountId) throw new Error('Could not resolve Deriv Demo account_id.');
+  if (kv) await kv.put('DERIV_DEMO_ACCT_ID', String(accountId));
+  return String(accountId);
+}
+
+async function getDerivOtpHttpUrl(derivToken, derivAppId, kv = null) {
+  const authHeaders = { Authorization: `Bearer ${derivToken}` };
+  if (derivAppId) authHeaders['Deriv-App-ID'] = String(derivAppId).trim();
+  const accountId = await getDerivDemoAccountId(derivToken, derivAppId, kv);
 
   const otpRes = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${accountId}/otp`, {
     method: 'POST',
@@ -231,17 +246,51 @@ async function getDerivOtpHttpUrl(derivToken, derivAppId) {
   });
   const otpJson = await otpRes.json();
   if (!otpRes.ok || !otpJson.data?.url) {
+    if (otpRes.status === 404 && kv) await kv.delete('DERIV_DEMO_ACCT_ID');
     const errMsg = otpJson.errors?.[0]?.message || JSON.stringify(otpJson).slice(0, 180);
     throw new Error(`Deriv OTP API (${otpRes.status}): ${errMsg}`);
   }
   return otpJson.data.url.replace(/^wss:\/\//i, 'https://');
 }
 
-async function runDerivOtpSession(derivToken, derivAppId, callbackFn) {
-  const otpHttpUrl = await getDerivOtpHttpUrl(derivToken, derivAppId);
-  const resp = await fetch(otpHttpUrl, { headers: { Upgrade: 'websocket' } });
-  const ws = resp.webSocket;
-  if (!ws) throw new Error(`HTTP ${resp.status} from Deriv OTP WebSocket`);
+async function runDerivOtpSession(derivToken, derivAppId, kvOrCb, maybeCb) {
+  const kv = typeof kvOrCb === 'function' ? null : kvOrCb;
+  const callbackFn = typeof kvOrCb === 'function' ? kvOrCb : maybeCb;
+
+  let ws = null;
+  let lastErr = null;
+  const backoffs = [1500, 3500, 7000];
+
+  for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+    try {
+      const otpHttpUrl = await getDerivOtpHttpUrl(derivToken, derivAppId, kv);
+      const resp = await fetch(otpHttpUrl, {
+        headers: {
+          Upgrade: 'websocket',
+          'User-Agent': 'alpha-trading-desk/1.0',
+        },
+      });
+      if (resp.webSocket) {
+        ws = resp.webSocket;
+        break;
+      }
+      lastErr = new Error(`HTTP ${resp.status} from Deriv OTP WebSocket`);
+      if (resp.status === 429 && attempt < backoffs.length) {
+        await sleep(backoffs[attempt]);
+        continue;
+      }
+      throw lastErr;
+    } catch (err) {
+      lastErr = err;
+      if (String(err.message || '').includes('429') && attempt < backoffs.length) {
+        await sleep(backoffs[attempt]);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!ws) throw lastErr || new Error('Failed to open Deriv OTP WebSocket.');
   ws.accept();
 
   const sendAndWait = (payload) =>
@@ -463,25 +512,25 @@ async function evaluateSetup(snapshot, params, geminiKey) {
   };
 }
 
-async function executeDerivEdge(derivToken, derivAppId, sig, params) {
-  return runDerivOtpSession(derivToken, derivAppId, async (sendAndWait) => {
+async function executeDerivEdge(derivToken, derivAppId, sig, params, kv = null) {
+  return runDerivOtpSession(derivToken, derivAppId, kv, async (sendAndWait) => {
     const balRes = await sendAndWait({ balance: 1 });
     const equity = Number(balRes.balance?.balance || 0);
     const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
     const requestedEngine = String(sig.contractMode || params.deriv_contract_mode || 'multiplier').toLowerCase();
     const pillar = getAssetPillar(sig.symbol);
 
-    // Query live Deriv contract specifications (authenticated session first, public WS fallback)
+    // Deriv 2026 contracts_for takes ONLY { contracts_for: symbol } (no currency/product_type)
     let available = [];
     try {
-      const contractsRes = await sendAndWait({ contracts_for: sig.symbol, currency: 'USD' });
+      const contractsRes = await sendAndWait({ contracts_for: sig.symbol });
       available = contractsRes.contracts_for?.available || [];
     } catch {
       available = [];
     }
     if (!available.length) {
       try {
-        const pubRes = await openPublicWsBatch([{ contracts_for: sig.symbol, currency: 'USD' }]);
+        const pubRes = await openPublicWsBatch([{ contracts_for: sig.symbol }]);
         available = pubRes[0]?.contracts_for?.available || [];
       } catch {
         available = [];
@@ -493,7 +542,7 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
       available.find((c) => c.contract_type === desiredOptType) ||
       available.find((c) => c.contract_type === (sig.direction === 'LONG' ? 'CALLE' : 'PUTE'));
 
-    // Engine A: Digital Options (when requested AND offered on symbol)
+    // Engine A: Digital Options (CALL / PUT Rise/Fall)
     if (requestedEngine === 'options' && optContract) {
       const desiredSec = sig.timeframe === '15M' ? 900 : 3600;
       const durSpec = chooseValidOptionDuration(optContract, desiredSec);
@@ -517,7 +566,7 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
       ].join('\n');
     }
 
-    // Engine B: Multipliers with smart asset defaults + self-healing range retry
+    // Engine B: Multipliers with smart defaults + self-healing multiplier range retry
     const fallbackNote =
       requestedEngine === 'options' && !optContract
         ? ' (Auto-routed to Multiplier: Options not offered on symbol)'
@@ -573,7 +622,6 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
     try {
       execResult = await submitMultiplierBuy(mult);
     } catch (buyErr) {
-      // Self-heal if Deriv specifies accepted multiplier list in the error message
       const rangeMatch = String(buyErr.message || '').match(/Accepts\s+([0-9,\s]+)/i);
       if (!rangeMatch) throw buyErr;
       const acceptedList = rangeMatch[1]
@@ -659,7 +707,7 @@ async function processSignalSnapshot(snapshot, chatId, env, isAutoCron = false) 
   await putJson(kv, 'signals', signals);
 
   if (params.auto_execute === 'true' && secrets.DERIV_TOKEN) {
-    const execReport = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, saved, params);
+    const execReport = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, saved, params, kv);
     saved.status = 'executed';
     await putJson(kv, 'signals', signals);
     await tgApi(token, 'sendMessage', {
@@ -1144,7 +1192,7 @@ async function handleCallback(cq, env) {
       const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
       if (!secrets.DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN.');
 
-      const report = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, sig, params);
+      const report = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, sig, params, kv);
       sig.status = 'executed';
       await putJson(kv, 'signals', signals);
       await tgApi(token, 'sendMessage', { chat_id: chatId, text: `EXECUTION REPORT:\n${report}` });
