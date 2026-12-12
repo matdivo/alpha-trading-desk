@@ -1,0 +1,10 @@
+{
+  "name": "alpha-trading-desk",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "login": "npx tgcloud login",
+    "push": "npx tgcloud push",
+    "migrate": "npx tgcloud migrate"
+  }
+}

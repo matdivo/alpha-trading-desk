@@ -1,0 +1,37 @@
+name: Binance Deriv PropFirm Cloud Engine
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+    - cron: '55 23 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        required: true
+        type: string
+        default: 'scan_now'
+      payload_json:
+        required: false
+        type: string
+        default: '{}'
+
+jobs:
+  execute-desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run Multi-Broker Engine
+        env:
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '55 23 * * *' && 'sweep_profits' || 'scan_now') }}
+          PAYLOAD_JSON: ${{ github.event.inputs.payload_json || '{}' }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          DEFAULT_CHAT_ID: ${{ secrets.DEFAULT_CHAT_ID }}
+          ACCOUNTS_CREDENTIALS_JSON: ${{ secrets.ACCOUNTS_CREDENTIALS_JSON }}
+          IS_DEMO: 'true'
+        run: python scripts/multi_broker_desk.py
