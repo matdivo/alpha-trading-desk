@@ -199,7 +199,7 @@ async function handleMessage(message, env) {
       const keyName = k.toUpperCase();
       let val = v.join(' ').trim();
       if (keyName === 'GH_REPO') val = normalizeRepo(val);
-      if (keyName === 'GEMINI_KEY' && !val.startsWith('AIza')) {
+      if (keyName === 'GEMINI_KEY' && !(val.startsWith('AQ.') || val.startsWith('AIza'))) {
         await tgApi(token, 'sendMessage', {
           chat_id: chatId,
           text: 'WARNING: Google AI Studio keys start with "AIzaSy...". Keys starting with "AQ." are Google Cloud keys and will fail. Get a free AIzaSy key at https://aistudio.google.com/apikey',
