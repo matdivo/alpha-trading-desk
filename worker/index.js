@@ -6,7 +6,7 @@ const DEFAULT_PARAMS = {
   min_confidence: '76',
   sweep_ratio: '0.50',
   auto_execute: 'false',
-  gemini_model: 'gemini-2.5-flash',
+  gemini_model: 'gemini-3.5-flash-lite',
   ema_fast: '50',
   ema_slow: '200',
   rsi_long_max: '42',
@@ -77,7 +77,7 @@ async function callGemini(geminiKey, modelName, systemPrompt, userPrompt) {
 async function evaluateSetup(snapshot, params, geminiKey, claudeKey) {
   const minConf = Number(params.min_confidence || 76);
   const minRr = Number(params.min_rr || 2.4);
-  const geminiModel = params.gemini_model || 'gemini-2.5-flash';
+  const geminiModel = params.gemini_model || 'gemini-3.5-flash-lite';
   const baseRisk =
     snapshot.asset_class === 'propfirm'
       ? Number(params.prop_risk_pct || 0.6)
