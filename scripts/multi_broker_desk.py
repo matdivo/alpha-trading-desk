@@ -81,40 +81,65 @@ def deriv_rpc(token: str, payload: dict) -> dict:
         ws.close()
 
 
+def get_valid_deriv_multiplier(token: str, symbol: str, desired_mult: int) -> int:
+    try:
+        res = deriv_rpc(token, {"contracts_for": symbol, "currency": "USD", "product_type": "basic"})
+        available = res.get("contracts_for", {}).get("available", [])
+        mult_contract = next((c for c in available if c.get("contract_type") == "MULTUP"), None)
+        if mult_contract and mult_contract.get("multiplier_range"):
+            valid_list = [int(m) for m in mult_contract["multiplier_range"]]
+            return min(valid_list, key=lambda x: abs(x - desired_mult))
+    except Exception:
+        pass
+    # Safe defaults by Deriv asset class
+    if symbol.startswith("R_"):
+        return 80
+    if symbol.startswith("cry"):
+        return 20
+    return 50
+
+
 def scan_markets(chat_id: str, params: dict):
     rsi_long = float(params.get("rsi_long_max", 40))
     rsi_short = float(params.get("rsi_short_min", 60))
+    active_types = {cfg.get("type") for cfg in CREDS_MAP.values()}
     candidates = []
 
-    try:
-        bn = ccxt.binanceusdm({"enableRateLimit": True})
-        for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"]:
-            ohlcv = bn.fetch_ohlcv(sym, timeframe="1h", limit=220)
-            df = pd.DataFrame(ohlcv, columns=["ts", "open", "high", "low", "close", "vol"])
-            candidates.append(("binance", sym, compute_indicators(df, params)))
-    except Exception as e:
-        send_tg(chat_id, f"Binance scan warning: {e}")
+    # 1. Binance USDS-M Futures (only when configured)
+    if "binance" in active_types:
+        try:
+            bn = ccxt.binanceusdm({"enableRateLimit": True})
+            for sym in ["BTC/USDT", "ETH/USDT", "SOL/USDT"]:
+                ohlcv = bn.fetch_ohlcv(sym, timeframe="1h", limit=220)
+                df = pd.DataFrame(ohlcv, columns=["ts", "open", "high", "low", "close", "vol"])
+                candidates.append(("binance", sym, compute_indicators(df, params)))
+        except Exception as e:
+            send_tg(chat_id, f"Binance scan warning: {e}")
 
-    try:
-        ws = create_connection(DERIV_WS_URL, timeout=15)
-        for sym in ["frxXAUUSD", "R_75", "frxEURUSD"]:
-            ws.send(json.dumps({
-                "ticks_history": sym,
-                "adjust_start_time": 1,
-                "count": 220,
-                "end": "latest",
-                "granularity": 3600,
-                "style": "candles",
-            }))
-            res = json.loads(ws.recv())
-            candles = res.get("candles", [])
-            if len(candles) >= 200:
-                df = pd.DataFrame(candles)[["open", "high", "low", "close"]]
-                candidates.append(("deriv", sym, compute_indicators(df, params)))
-        ws.close()
-    except Exception as e:
-        send_tg(chat_id, f"Deriv scan warning: {e}")
+    # 2. Deriv Multi-Asset (Synthetics, Crypto, Gold, Forex)
+    if "deriv" in active_types or not active_types:
+        try:
+            ws = create_connection(DERIV_WS_URL, timeout=15)
+            deriv_symbols = ["R_75", "R_100", "cryBTCUSD", "frxXAUUSD", "frxEURUSD"]
+            for sym in deriv_symbols:
+                ws.send(json.dumps({
+                    "ticks_history": sym,
+                    "adjust_start_time": 1,
+                    "count": 220,
+                    "end": "latest",
+                    "granularity": 3600,
+                    "style": "candles",
+                }))
+                res = json.loads(ws.recv())
+                candles = res.get("candles", [])
+                if len(candles) >= 200:
+                    df = pd.DataFrame(candles)[["open", "high", "low", "close"]]
+                    candidates.append(("deriv", sym, compute_indicators(df, params)))
+            ws.close()
+        except Exception as e:
+            send_tg(chat_id, f"Deriv scan warning: {e}")
 
+    # 3. Prop Firm MT5 via MetaApi (only when configured)
     prop_cfg = next((c for c in CREDS_MAP.values() if c.get("type") == "propfirm"), None)
     if prop_cfg:
         try:
@@ -184,8 +209,10 @@ def execute_across_accounts(sig: dict, registered_accounts: list, params: dict) 
                 bal_res = deriv_rpc(cfg["token"], {"balance": 1})
                 equity = float(bal_res["balance"]["balance"])
                 stake = round(max(1.0, equity * (sig["riskPct"] / 100.0)), 2)
-                mult = int(params.get("deriv_multiplier", 50))
+                desired_mult = int(params.get("deriv_multiplier", 50))
+                mult = get_valid_deriv_multiplier(cfg["token"], sig["symbol"], desired_mult)
                 contract_type = "MULTUP" if sig["direction"] == "LONG" else "MULTDOWN"
+                sl_dollars = round(stake * 0.90, 2)
                 tp_dollars = round(stake * float(params.get("min_rr", 2.4)), 2)
 
                 buy_res = deriv_rpc(cfg["token"], {
@@ -199,13 +226,16 @@ def execute_across_accounts(sig: dict, registered_accounts: list, params: dict) 
                         "symbol": sig["symbol"],
                         "multiplier": mult,
                         "limit_order": {
-                            "stop_loss": stake,
+                            "stop_loss": sl_dollars,
                             "take_profit": tp_dollars,
                         },
                     },
                 })
                 cid = buy_res["buy"]["contract_id"]
-                logs.append(f"[{acct_key}] Opened {contract_type} {sig['symbol']} Stake ${stake} (x{mult}) | Contract #{cid}")
+                logs.append(
+                    f"[{acct_key}] Opened {contract_type} {sig['symbol']} | Stake: ${stake} (x{mult}) | "
+                    f"SL: -${sl_dollars} / TP: +${tp_dollars} | Contract #{cid}"
+                )
 
             elif target_class == "propfirm":
                 headers = {"auth-token": cfg["metaapi_token"], "Content-Type": "application/json"}
