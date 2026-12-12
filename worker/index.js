@@ -12,7 +12,7 @@ const DEFAULT_PARAMS = {
   min_adx: '22',
   deriv_multiplier: '50',
   deriv_contract_mode: 'hybrid', // 'hybrid' | 'multiplier' | 'options'
-  deriv_fallback_focus: 'true',  // Focuses on 24/7 Deriv Synthetics/Crypto when primary scan has 0 setups
+  deriv_fallback_focus: 'true',  // Widens RSI pullback band (<=48 / >=52) on 24/7 Deriv when primary scan is quiet
   extensive_scan: 'true',        // Scans both 1H and 15M timeframes
   cooldown_hours: '4',
 };
@@ -22,7 +22,6 @@ const DERIV_PUBLIC_ENDPOINTS = [
   'https://api.derivws.com/trading/v1/options/ws/public',
 ];
 
-// Pillar 1 & 2: 24/7 Synthetics (Volatility, 1-Second Volatility, Jump) + 24/7 Crypto
 const DERIV_247_SYMBOLS = [
   'R_10', 'R_25', 'R_50', 'R_75', 'R_100',
   '1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V',
@@ -30,19 +29,23 @@ const DERIV_247_SYMBOLS = [
   'cryBTCUSD', 'cryETHUSD',
 ];
 
-// High-liquidity 15M intraday basket (24/7)
 const DERIV_INTRADAY_15M_SYMBOLS = [
   'R_75', 'R_100', '1HZ75V', '1HZ100V', 'JD50', 'JD75', 'cryBTCUSD', 'cryETHUSD',
 ];
 
-// Pillar 3 & 4: Weekday Forex Majors + Precious Metals
 const DERIV_WEEKDAY_FX_SYMBOLS = [
   'frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'frxAUDUSD', 'frxUSDCAD',
   'frxXAUUSD', 'frxXAGUSD',
 ];
 
-const QUANT_AUDITOR_SYSTEM =
-  'You are an institutional quantitative risk & structure auditor for Deriv multi-asset markets (Synthetics, Crypto, Forex, Commodities). A deterministic algorithm has already computed exact entry, stop_loss (1.5x Wilder ATR), and take_profit (>= 2.6x R:R). Audit trend alignment (last_close vs ema_slow), EMA50 slope (ema_fast vs ema_fast_prev5), trend strength (adx14), and RSI pullback quality. Approve clean trend-pullback setups with confidence >= 76; veto if momentum is rolling over against the trade, ADX indicates dead chop (< 19), or volatility is erratic. Return ONLY raw JSON.';
+const QUANT_AUDITOR_SYSTEM = [
+  'You are an institutional quantitative risk auditor for Deriv multi-asset markets (Synthetics, Crypto, Forex, Commodities).',
+  'The deterministic quant engine has ALREADY verified trend alignment and EMA-50 slope:',
+  '- For LONG: last_close > ema_slow, ema_fast >= ema_slow, and ema_fast slope is rising.',
+  '- For SHORT: last_close < ema_slow, ema_fast <= ema_slow, and ema_fast slope is falling.',
+  'Do NOT contradict those verified inequalities. Audit ONLY: (1) ADX trend strength (adx14 >= 20), (2) RSI pullback quality (healthy dip in uptrend or bounce in downtrend, not extreme blow-off), and (3) ATR volatility proportionality.',
+  'Approve clean setups with confidence >= 76; veto only if ADX shows dead chop (< 19) or volatility/RSI is extreme. Return ONLY raw JSON.',
+].join(' ');
 
 function getAssetPillar(symbol) {
   if (symbol.startsWith('cry')) return 'CRYPTO';
@@ -53,12 +56,41 @@ function getAssetPillar(symbol) {
 
 function isForexMarketOpen() {
   const now = new Date();
-  const day = now.getUTCDay(); // 0 = Sun, 6 = Sat
+  const day = now.getUTCDay();
   const hour = now.getUTCHours();
   if (day === 6) return false;
   if (day === 5 && hour >= 21) return false;
   if (day === 0 && hour < 21) return false;
   return true;
+}
+
+function parseDurationToSeconds(durStr) {
+  const m = String(durStr || '').trim().match(/^(\d+)([smhd])$/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === 's') return val;
+  if (unit === 'm') return val * 60;
+  if (unit === 'h') return val * 3600;
+  if (unit === 'd') return val * 86400;
+  return null;
+}
+
+function chooseValidOptionDuration(contractMeta, desiredSeconds) {
+  const minSec = parseDurationToSeconds(contractMeta?.min_contract_duration) ?? 60;
+  const maxSec = parseDurationToSeconds(contractMeta?.max_contract_duration) ?? 86400;
+  const clamped = Math.min(maxSec, Math.max(minSec, desiredSeconds));
+
+  if (clamped >= 86400 && clamped % 86400 === 0) {
+    return { duration: clamped / 86400, duration_unit: 'd', label: `${clamped / 86400}d` };
+  }
+  if (clamped >= 3600 && clamped % 3600 === 0) {
+    return { duration: clamped / 3600, duration_unit: 'h', label: `${clamped / 3600}h` };
+  }
+  if (clamped >= 60 && clamped % 60 === 0) {
+    return { duration: Math.round(clamped / 60), duration_unit: 'm', label: `${Math.round(clamped / 60)}m` };
+  }
+  return { duration: Math.max(15, Math.round(clamped)), duration_unit: 's', label: `${Math.max(15, Math.round(clamped))}s` };
 }
 
 async function getJson(kv, key, fallback) {
@@ -325,8 +357,12 @@ function buildDeterministicLevels(snapshot, params) {
   const emaSlow = Number(snapshot.ema_slow);
   const rsi = Number(snapshot.rsi14);
 
-  const isLong = entry > emaSlow && emaFast >= emaSlow && rsi <= 52;
-  const isShort = entry < emaSlow && emaFast <= emaSlow && rsi >= 48;
+  const hasPrev = snapshot.ema_fast_prev5 !== undefined && snapshot.ema_fast_prev5 !== null;
+  const slopeUp = hasPrev ? emaFast >= Number(snapshot.ema_fast_prev5) : true;
+  const slopeDown = hasPrev ? emaFast <= Number(snapshot.ema_fast_prev5) : true;
+
+  const isLong = entry > emaSlow && emaFast >= emaSlow && slopeUp && rsi <= 52;
+  const isShort = entry < emaSlow && emaFast <= emaSlow && slopeDown && rsi >= 48;
   if (!isLong && !isShort) return null;
 
   const stopDist = atr * 1.5;
@@ -335,6 +371,7 @@ function buildDeterministicLevels(snapshot, params) {
   return isLong
     ? {
         direction: 'LONG',
+        trendLabel: 'BULLISH_UPTREND_PULLBACK (last_close > ema_slow, ema_fast >= ema_slow, rising EMA50 slope)',
         entry: Number(entry.toFixed(5)),
         stopLoss: Number((entry - stopDist).toFixed(5)),
         takeProfit: Number((entry + tpDist).toFixed(5)),
@@ -342,6 +379,7 @@ function buildDeterministicLevels(snapshot, params) {
       }
     : {
         direction: 'SHORT',
+        trendLabel: 'BEARISH_DOWNTREND_PULLBACK (last_close < ema_slow, ema_fast <= ema_slow, falling EMA50 slope)',
         entry: Number(entry.toFixed(5)),
         stopLoss: Number((entry + stopDist).toFixed(5)),
         takeProfit: Number((entry - tpDist).toFixed(5)),
@@ -353,7 +391,6 @@ function resolveContractEngine(snapshot, params) {
   const modeSetting = String(snapshot.contract_mode || params.deriv_contract_mode || 'hybrid').toLowerCase();
   if (modeSetting === 'options') return 'options';
   if (modeSetting === 'multiplier') return 'multiplier';
-  // Hybrid routing: strong sustained trends (ADX >= 25) -> Multipliers (uncapped 1:2.6 R:R); moderate trends -> Options
   return Number(snapshot.adx14 || 0) >= 25 ? 'multiplier' : 'options';
 }
 
@@ -389,7 +426,7 @@ async function evaluateSetup(snapshot, params, geminiKey) {
   if (!levels) {
     return {
       approved: false,
-      reason: `Quant Rule Filter: Price (${snapshot.last_close}), EMA50 (${snapshot.ema_fast}), EMA200 (${snapshot.ema_slow}), and RSI (${snapshot.rsi14}) are not aligned in a trend pullback.`,
+      reason: `Quant Rule Filter: Price (${snapshot.last_close}), EMA50 (${snapshot.ema_fast}, prev5: ${snapshot.ema_fast_prev5 ?? 'n/a'}), EMA200 (${snapshot.ema_slow}), and RSI (${snapshot.rsi14}) are not aligned with trend + EMA50 slope.`,
     };
   }
 
@@ -398,7 +435,13 @@ async function evaluateSetup(snapshot, params, geminiKey) {
     geminiKey,
     geminiModel,
     QUANT_AUDITOR_SYSTEM,
-    `Pillar: ${getAssetPillar(snapshot.symbol)} | Engine: ${engine.toUpperCase()}\nTelemetry: ${JSON.stringify(snapshot)}\nCalculated Levels (1.5x ATR Stop, ${levels.rrRatio}x R:R): ${JSON.stringify(levels)}\nReturn ONLY JSON: {"approved":boolean,"confidence":number,"thesis":"2 concise sentences explaining trend slope, pullback edge, and R:R"}`
+    [
+      `Verified Structure: ${levels.trendLabel}`,
+      `Pillar: ${getAssetPillar(snapshot.symbol)} | Engine: ${engine.toUpperCase()}`,
+      `Telemetry: ${JSON.stringify(snapshot)}`,
+      `Deterministic Levels (1.5x ATR Stop, ${levels.rrRatio}x R:R): ${JSON.stringify(levels)}`,
+      `Return ONLY JSON: {"approved":boolean,"confidence":number,"thesis":"2 concise sentences explaining trend alignment, RSI pullback quality, and R:R"}`,
+    ].join('\n')
   );
 
   if (!audit.approved || Number(audit.confidence) < minConf) {
@@ -425,44 +468,61 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
     const balRes = await sendAndWait({ balance: 1 });
     const equity = Number(balRes.balance?.balance || 0);
     const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
-    const engine = String(sig.contractMode || 'multiplier').toLowerCase();
+    const requestedEngine = String(sig.contractMode || params.deriv_contract_mode || 'multiplier').toLowerCase();
     const pillar = getAssetPillar(sig.symbol);
 
-    // Engine A: Digital Options (CALL / PUT Rise/Fall)
-    if (engine === 'options') {
-      const optType = sig.direction === 'LONG' ? 'CALL' : 'PUT';
-      const durationMins = sig.timeframe === '15M' ? 15 : 60;
+    // Inspect live Deriv contract specifications for this symbol (2026 clean schema)
+    let available = [];
+    try {
+      const contractsRes = await sendAndWait({ contracts_for: sig.symbol });
+      available = contractsRes.contracts_for?.available || [];
+    } catch {
+      available = [];
+    }
+
+    const desiredOptType = sig.direction === 'LONG' ? 'CALL' : 'PUT';
+    const optContract =
+      available.find((c) => c.contract_type === desiredOptType) ||
+      available.find((c) => c.contract_type === (sig.direction === 'LONG' ? 'CALLE' : 'PUTE'));
+
+    // Engine A: Digital Options (executed when requested AND supported on this symbol)
+    if (requestedEngine === 'options' && optContract) {
+      const desiredSec = sig.timeframe === '15M' ? 900 : 3600;
+      const durSpec = chooseValidOptionDuration(optContract, desiredSec);
       const buyRes = await sendAndWait({
         buy: 1,
         price: stake,
         parameters: {
           amount: stake,
           basis: 'stake',
-          contract_type: optType,
+          contract_type: optContract.contract_type,
           currency: 'USD',
           underlying_symbol: sig.symbol,
-          duration: durationMins,
-          duration_unit: 'm',
+          duration: durSpec.duration,
+          duration_unit: durSpec.duration_unit,
         },
       });
-      return `[DERIV ${pillar} OPTIONS] Opened ${optType} ${sig.symbol} (${durationMins}m) | Equity: $${equity.toFixed(2)} | Stake: $${stake} | Contract #${buyRes.buy?.contract_id}`;
+      const payout = Number(buyRes.buy?.payout || 0);
+      return [
+        `[DERIV ${pillar} OPTIONS] Opened ${optContract.contract_type} ${sig.symbol} (${durSpec.label})`,
+        `Equity: $${equity.toFixed(2)} | Stake: $${stake} | Max Payout: $${payout.toFixed(2)} | Contract #${buyRes.buy?.contract_id}`,
+      ].join('\n');
     }
 
-    // Engine B: Multipliers (MULTUP / MULTDOWN with 1:2.6 R:R SL/TP)
+    // Engine B: Multipliers (primary or automatic fallback when symbol doesn't offer Digital Options)
+    const fallbackNote =
+      requestedEngine === 'options' && !optContract
+        ? ' (Auto-routed to Multiplier: Options not offered on symbol)'
+        : '';
+
     const desiredMult = Number(params.deriv_multiplier || 50);
     let mult = sig.symbol.startsWith('cry') ? 20 : desiredMult;
-    try {
-      const contractsRes = await sendAndWait({ contracts_for: sig.symbol, currency: 'USD' });
-      const available = contractsRes.contracts_for?.available || [];
-      const multContract = available.find((c) => c.contract_type === 'MULTUP');
-      if (multContract?.multiplier_range?.length) {
-        const valid = multContract.multiplier_range.map(Number);
-        mult = valid.reduce((prev, curr) =>
-          Math.abs(curr - desiredMult) < Math.abs(prev - desiredMult) ? curr : prev
-        );
-      }
-    } catch {
-      mult = sig.symbol.startsWith('cry') ? 20 : 50;
+    const multContract = available.find((c) => c.contract_type === 'MULTUP');
+    if (multContract?.multiplier_range?.length) {
+      const valid = multContract.multiplier_range.map(Number);
+      mult = valid.reduce((prev, curr) =>
+        Math.abs(curr - desiredMult) < Math.abs(prev - desiredMult) ? curr : prev
+      );
     }
 
     const entry = Number(sig.entryPrice);
@@ -490,7 +550,10 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
       },
     });
 
-    return `[DERIV ${pillar} MULTIPLIER] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +$${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
+    return [
+      `[DERIV ${pillar} MULTIPLIER] Opened ${contractType} ${sig.symbol}${fallbackNote}`,
+      `Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +$${tpDollars} | Contract #${buyRes.buy?.contract_id}`,
+    ].join('\n');
   });
 }
 
@@ -640,22 +703,24 @@ async function runDerivEdgeScan(chatId, env, silentIfEmpty = false) {
     computedList.push({ sym, tf, pillar: getAssetPillar(sym), ind });
   }
 
-  const findMatches = (longMax, shortMin, adxFloor, requireSlope) => {
+  const findMatches = (longMax, shortMin, adxFloor) => {
     const out = [];
     for (const item of computedList) {
       const { sym, tf, ind } = item;
       const slopeUp = ind.ema_fast >= ind.ema_fast_prev5;
+      const slopeDown = ind.ema_fast <= ind.ema_fast_prev5;
+
       const bullish =
         ind.last_close > ind.ema_slow &&
         ind.ema_fast >= ind.ema_slow &&
-        (!requireSlope || slopeUp) &&
+        slopeUp &&
         ind.adx14 >= adxFloor &&
         ind.rsi14 <= longMax;
 
       const bearish =
         ind.last_close < ind.ema_slow &&
         ind.ema_fast <= ind.ema_slow &&
-        (!requireSlope || !slopeUp) &&
+        slopeDown &&
         ind.adx14 >= adxFloor &&
         ind.rsi14 >= shortMin;
 
@@ -673,11 +738,11 @@ async function runDerivEdgeScan(chatId, env, silentIfEmpty = false) {
     return out.sort((a, b) => b.ind.adx14 - a.ind.adx14).slice(0, 3);
   };
 
-  let matches = findMatches(rsiLong, rsiShort, minAdx, true);
+  let matches = findMatches(rsiLong, rsiShort, minAdx);
   let usedFallback = false;
 
   if (matches.length === 0 && fallbackFocus) {
-    matches = findMatches(Math.max(rsiLong, 47), Math.min(rsiShort, 53), Math.min(minAdx, 20), false);
+    matches = findMatches(Math.max(rsiLong, 48), Math.min(rsiShort, 52), Math.min(minAdx, 20));
     if (matches.length > 0) usedFallback = true;
   }
 
