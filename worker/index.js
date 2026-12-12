@@ -62,11 +62,7 @@ function extractJson(text) {
 
 async function openWsSession(wsUrl, requestsList, authorizeToken = null) {
   const resp = await fetch(wsUrl, {
-    headers: {
-      Upgrade: 'websocket',
-      Origin: 'https://app.deriv.com',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
+    headers: { Upgrade: 'websocket' },
   });
   const ws = resp.webSocket;
   if (!ws) {
@@ -332,63 +328,91 @@ async function evaluateSetup(snapshot, params, geminiKey) {
 }
 
 async function executeDerivEdge(derivToken, derivAppId, sig, params) {
-  const desiredMult = Number(params.deriv_multiplier || 50);
-  const [balRes, contractsRes] = await derivEdgeBatch(
-    [
-      { balance: 1 },
-      { contracts_for: sig.symbol, currency: 'USD', product_type: 'basic' },
-    ],
-    derivToken,
-    derivAppId
-  );
-
-  const equity = Number(balRes.balance?.balance || 0);
-  const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
-
-  const available = contractsRes.contracts_for?.available || [];
-  const multContract = available.find((c) => c.contract_type === 'MULTUP');
-  let mult = desiredMult;
-  if (multContract?.multiplier_range?.length) {
-    const valid = multContract.multiplier_range.map(Number);
-    mult = valid.reduce((prev, curr) => (Math.abs(curr - desiredMult) < Math.abs(prev - desiredMult) ? curr : prev));
-  } else if (sig.symbol.startsWith('R_') || sig.symbol.startsWith('1HZ')) {
-    mult = 80;
-  } else if (sig.symbol.startsWith('cry')) {
-    mult = 20;
+  const otpHttpUrl = await getDerivOtpWsUrl(derivToken, derivAppId);
+  const resp = await fetch(otpHttpUrl, {
+    headers: { Upgrade: 'websocket' },
+  });
+  const ws = resp.webSocket;
+  if (!ws) {
+    throw new Error(`HTTP ${resp.status} from ${otpHttpUrl}`);
   }
+  ws.accept();
 
-  const entry = Number(sig.entryPrice);
-  const stopPct = entry > 0 ? Math.abs(entry - Number(sig.stopLoss)) / entry : 0.01;
-  const tpPct = entry > 0 ? Math.abs(Number(sig.takeProfit) - entry) / entry : 0.025;
+  const sendAndWait = (payload) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Deriv WS timeout (12s)')), 12000);
+      const onMsg = (evt) => {
+        clearTimeout(timer);
+        ws.removeEventListener('message', onMsg);
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.error) reject(new Error(data.error.message || JSON.stringify(data.error)));
+          else resolve(data);
+        } catch (e) {
+          reject(e);
+        }
+      };
+      ws.addEventListener('message', onMsg);
+      ws.send(JSON.stringify(payload));
+    });
 
-  const slDollars = Number(Math.min(stake * 0.95, Math.max(1.0, stake * stopPct * mult)).toFixed(2));
-  const tpDollars = Number(Math.max(slDollars * Number(params.min_rr || 2.5), stake * tpPct * mult).toFixed(2));
-  const contractType = sig.direction === 'LONG' ? 'MULTUP' : 'MULTDOWN';
+  try {
+    const balRes = await sendAndWait({ balance: 1 });
+    const equity = Number(balRes.balance?.balance || 0);
+    const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
 
-  const [buyRes] = await derivEdgeBatch(
-    [
-      {
-        buy: 1,
-        price: stake,
-        parameters: {
-          amount: stake,
-          basis: 'stake',
-          contract_type: contractType,
-          currency: 'USD',
-          symbol: sig.symbol,
-          multiplier: mult,
-          limit_order: {
-            stop_loss: slDollars,
-            take_profit: tpDollars,
-          },
+    const desiredMult = Number(params.deriv_multiplier || 50);
+    let mult = desiredMult;
+    try {
+      const contractsRes = await sendAndWait({
+        contracts_for: sig.symbol,
+        currency: 'USD',
+        product_type: 'basic',
+      });
+      const available = contractsRes.contracts_for?.available || [];
+      const multContract = available.find((c) => c.contract_type === 'MULTUP');
+      if (multContract?.multiplier_range?.length) {
+        const valid = multContract.multiplier_range.map(Number);
+        mult = valid.reduce((prev, curr) =>
+          Math.abs(curr - desiredMult) < Math.abs(prev - desiredMult) ? curr : prev
+        );
+      }
+    } catch {
+      if (sig.symbol.startsWith('R_') || sig.symbol.startsWith('1HZ')) mult = 80;
+      else if (sig.symbol.startsWith('cry')) mult = 20;
+    }
+
+    const entry = Number(sig.entryPrice);
+    const stopPct = entry > 0 ? Math.abs(entry - Number(sig.stopLoss)) / entry : 0.01;
+    const tpPct = entry > 0 ? Math.abs(Number(sig.takeProfit) - entry) / entry : 0.025;
+
+    const slDollars = Number(Math.min(stake * 0.95, Math.max(1.0, stake * stopPct * mult)).toFixed(2));
+    const tpDollars = Number(Math.max(slDollars * Number(params.min_rr || 2.5), stake * tpPct * mult).toFixed(2));
+    const contractType = sig.direction === 'LONG' ? 'MULTUP' : 'MULTDOWN';
+
+    const buyRes = await sendAndWait({
+      buy: 1,
+      price: stake,
+      parameters: {
+        amount: stake,
+        basis: 'stake',
+        contract_type: contractType,
+        currency: 'USD',
+        symbol: sig.symbol,
+        multiplier: mult,
+        limit_order: {
+          stop_loss: slDollars,
+          take_profit: tpDollars,
         },
       },
-    ],
-    derivToken,
-    derivAppId
-  );
+    });
 
-  return `[DERIV_DEMO] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
+    return `[DERIV_DEMO] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +$${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
+  } finally {
+    try {
+      ws.close();
+    } catch {}
+  }
 }
 
 async function dispatchGitHub(ghPat, rawRepo, mode, payload) {
