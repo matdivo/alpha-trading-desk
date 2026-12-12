@@ -15,11 +15,10 @@ const DEFAULT_PARAMS = {
   deriv_multiplier: '50',
 };
 
-const DERIV_ENDPOINTS = [
+const DERIV_PUBLIC_ENDPOINTS = [
+  'https://api-core.deriv.com/options/v1/ws/public',
+  'https://api.derivws.com/trading/v1/options/ws/public',
   'https://ws.derivws.com/websockets/v3?app_id=1089',
-  'https://green.derivws.com/websockets/v3?app_id=1089',
-  'https://blue.derivws.com/websockets/v3?app_id=1089',
-  'https://ws.binaryws.com/websockets/v3?app_id=1089',
 ];
 
 const DERIV_SYMBOLS = ['R_75', 'R_100', '1HZ75V', 'cryBTCUSD', 'cryETHUSD', 'frxXAUUSD', 'frxEURUSD'];
@@ -61,57 +60,108 @@ function extractJson(text) {
   return JSON.parse(clean.slice(s, e + 1));
 }
 
-// --- Native Cloudflare Edge WebSocket RPC for Deriv ---
-async function derivEdgeBatch(requestsList, derivToken = null) {
-  let lastErr = null;
-  for (const url of DERIV_ENDPOINTS) {
+async function openWsSession(wsUrl, requestsList, authorizeToken = null) {
+  const resp = await fetch(wsUrl, {
+    headers: {
+      Upgrade: 'websocket',
+      Origin: 'https://app.deriv.com',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    },
+  });
+  const ws = resp.webSocket;
+  if (!ws) {
+    throw new Error(`HTTP ${resp.status} from ${wsUrl}`);
+  }
+  ws.accept();
+
+  const sendAndWait = (payload) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Deriv WS timeout (12s)')), 12000);
+      const onMsg = (evt) => {
+        clearTimeout(timer);
+        ws.removeEventListener('message', onMsg);
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.error) reject(new Error(data.error.message || JSON.stringify(data.error)));
+          else resolve(data);
+        } catch (e) {
+          reject(e);
+        }
+      };
+      ws.addEventListener('message', onMsg);
+      ws.send(JSON.stringify(payload));
+    });
+
+  try {
+    if (authorizeToken) {
+      await sendAndWait({ authorize: authorizeToken });
+    }
+    const results = [];
+    for (const req of requestsList) {
+      results.push(await sendAndWait(req));
+    }
+    return results;
+  } finally {
     try {
-      const resp = await fetch(url, {
-        headers: {
-          Upgrade: 'websocket',
-          Origin: 'https://app.deriv.com',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        },
-      });
-      const ws = resp.webSocket;
-      if (!ws) {
-        lastErr = new Error(`HTTP ${resp.status} from ${url}`);
-        continue;
-      }
-      ws.accept();
-
-      const sendAndWait = (payload) =>
-        new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('Deriv WS timeout (12s)')), 12000);
-          const onMsg = (evt) => {
-            clearTimeout(timer);
-            ws.removeEventListener('message', onMsg);
-            try {
-              const data = JSON.parse(evt.data);
-              if (data.error) reject(new Error(data.error.message || JSON.stringify(data.error)));
-              else resolve(data);
-            } catch (e) {
-              reject(e);
-            }
-          };
-          ws.addEventListener('message', onMsg);
-          ws.send(JSON.stringify(payload));
-        });
-
-      if (derivToken) {
-        await sendAndWait({ authorize: derivToken });
-      }
-
-      const results = [];
-      for (const req of requestsList) {
-        results.push(await sendAndWait(req));
-      }
       ws.close();
-      return results;
+    } catch {}
+  }
+}
+
+async function getDerivOtpWsUrl(derivToken, derivAppId = null) {
+  const headers = {
+    Authorization: `Bearer ${derivToken}`,
+    'Content-Type': 'application/json',
+  };
+  if (derivAppId) headers['Deriv-App-ID'] = String(derivAppId).trim();
+
+  const acctsRes = await fetch('https://api.derivws.com/trading/v1/options/accounts', { headers });
+  const acctsJson = await acctsRes.json();
+  if (!acctsRes.ok) {
+    const errMsg = acctsJson.errors?.[0]?.message || JSON.stringify(acctsJson).slice(0, 180);
+    throw new Error(`Deriv Accounts API (${acctsRes.status}): ${errMsg}`);
+  }
+  const list = Array.isArray(acctsJson.data) ? acctsJson.data : acctsJson.data?.accounts || [];
+  const demoAcct = list.find((a) => a.account_type === 'demo' || String(a.id || a.account_id).startsWith('DOT')) || list[0];
+  const accountId = demoAcct?.id || demoAcct?.account_id;
+  if (!accountId) throw new Error('No Deriv Options account found for this token.');
+
+  const otpRes = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${accountId}/otp`, {
+    method: 'POST',
+    headers,
+  });
+  const otpJson = await otpRes.json();
+  if (!otpRes.ok || !otpJson.data?.url) {
+    const errMsg = otpJson.errors?.[0]?.message || JSON.stringify(otpJson).slice(0, 180);
+    throw new Error(`Deriv OTP API (${otpRes.status}): ${errMsg}`);
+  }
+  return otpJson.data.url.replace(/^wss:\/\//i, 'https://');
+}
+
+async function derivEdgeBatch(requestsList, derivToken = null, derivAppId = null) {
+  let lastErr = null;
+
+  // 1. Try public endpoints (and direct authorize if a legacy token is passed)
+  for (const url of DERIV_PUBLIC_ENDPOINTS) {
+    try {
+      return await openWsSession(url, requestsList, derivToken);
     } catch (err) {
       lastErr = err;
     }
   }
+
+  // 2. If authenticated call failed, try Deriv's 2026 REST OTP WebSocket flow
+  if (derivToken) {
+    try {
+      const otpHttpUrl = await getDerivOtpWsUrl(derivToken, derivAppId);
+      return await openWsSession(otpHttpUrl, requestsList, null);
+    } catch (otpErr) {
+      throw new Error(
+        `${otpErr.message} | Tip: Generate a Personal Access Token (PAT) + App ID at https://developers.deriv.com and save both via /setkey DERIV_TOKEN <pat> and /setkey DERIV_APP_ID <app_id>.`
+      );
+    }
+  }
+
   throw lastErr || new Error('All Deriv WebSocket endpoints failed.');
 }
 
@@ -136,7 +186,6 @@ function computeIndicators(candles, params) {
   const emaFastArr = calcEmaSeries(closes, fastLen);
   const emaSlowArr = calcEmaSeries(closes, slowLen);
 
-  // Wilder / 14-period RSI
   let gains = 0;
   let losses = 0;
   for (let i = n - 14; i < n; i++) {
@@ -147,7 +196,6 @@ function computeIndicators(candles, params) {
   const rs = losses === 0 ? 100 : gains / losses;
   const rsi14 = 100 - 100 / (1 + rs);
 
-  // 14-period ATR & ADX
   const trs = [];
   const plusDMs = [];
   const minusDMs = [];
@@ -175,7 +223,6 @@ function computeIndicators(candles, params) {
   return {
     last_close: Number(closes[n - 1].toFixed(5)),
     ema_fast: Number(emaFastArr[n - 1].toFixed(5)),
-    ema_fast_prev5: Number(emaFastArr[Math.max(0, n - 6)].toFixed(5)),
     ema_slow: Number(emaSlowArr[n - 1].toFixed(5)),
     rsi14: Number(rsi14.toFixed(2)),
     atr14: Number(atr14.toFixed(5)),
@@ -284,14 +331,15 @@ async function evaluateSetup(snapshot, params, geminiKey) {
   };
 }
 
-async function executeDerivEdge(derivToken, sig, params) {
+async function executeDerivEdge(derivToken, derivAppId, sig, params) {
   const desiredMult = Number(params.deriv_multiplier || 50);
   const [balRes, contractsRes] = await derivEdgeBatch(
     [
       { balance: 1 },
       { contracts_for: sig.symbol, currency: 'USD', product_type: 'basic' },
     ],
-    derivToken
+    derivToken,
+    derivAppId
   );
 
   const equity = Number(balRes.balance?.balance || 0);
@@ -336,10 +384,11 @@ async function executeDerivEdge(derivToken, sig, params) {
         },
       },
     ],
-    derivToken
+    derivToken,
+    derivAppId
   );
 
-  return `[DERIV_DEMO] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +$${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
+  return `[DERIV_DEMO] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
 }
 
 async function dispatchGitHub(ghPat, rawRepo, mode, payload) {
@@ -381,13 +430,13 @@ async function handleMessage(message, env) {
         text: [
           'BINANCE + DERIV + PROP FIRM CLOUD DESK',
           '',
-          '/setkey <NAME> <VAL> — GEMINI_KEY, CLAUDE_KEY, DERIV_TOKEN, GH_PAT, GH_REPO',
+          '/setkey <NAME> <VAL> — GEMINI_KEY, DERIV_TOKEN, DERIV_APP_ID, GH_PAT, GH_REPO',
           '/setparam <PARAM> <VAL> — risk_pct, prop_risk_pct, min_rr, min_confidence, min_adx, auto_execute',
           '/params — View live settings',
           '/addaccount <KEY> <binance|deriv|propfirm> <HWM>',
           '/toggleaccount <KEY> <1|0> — Enable or pause an account',
           '/accounts — List accounts & High-Water Marks',
-          '/scan — Scan all 7 Deriv markets live + dispatch GitHub scan',
+          '/scan — Scan all 7 Deriv markets live on Cloudflare Edge',
           '/sweep — Run 50/50 High-Water Mark profit sweep',
           '/trades — View recent signals',
           '/kill — EMERGENCY FLATTEN all open positions',
@@ -407,14 +456,15 @@ async function handleMessage(message, env) {
       secrets[keyName] = val;
       await putJson(kv, 'secrets', secrets);
 
-      // Auto-delete sensitive token messages from Telegram chat
       if (['DERIV_TOKEN', 'GEMINI_KEY', 'CLAUDE_KEY', 'GH_PAT'].includes(keyName)) {
         await tgApi(token, 'deleteMessage', { chat_id: chatId, message_id: message.message_id }).catch(() => {});
       }
 
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: keyName === 'GH_REPO' ? `Saved GH_REPO = ${val}` : `Saved ${keyName} securely (message deleted).`,
+        text: ['DERIV_TOKEN', 'GEMINI_KEY', 'CLAUDE_KEY', 'GH_PAT'].includes(keyName)
+          ? `Saved ${keyName} securely (message deleted).`
+          : `Saved ${keyName} = ${val}`,
       });
       return;
     }
@@ -525,7 +575,7 @@ async function handleMessage(message, env) {
     if (text === '/scan') {
       const statusMsg = await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: 'Scanning all 7 Deriv markets on Cloudflare Edge...',
+        text: 'Scanning all 7 Deriv markets via api-core.deriv.com...',
       });
       const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
       const rsiLong = Number(params.rsi_long_max || 42);
@@ -595,11 +645,15 @@ async function handleMessage(message, env) {
       const secrets = await getJson(kv, 'secrets', {});
       const reports = [];
       if (secrets.DERIV_TOKEN) {
-        const [portRes] = await derivEdgeBatch([{ sell_expired: 1 }, { portfolio: 1 }], secrets.DERIV_TOKEN);
+        const [portRes] = await derivEdgeBatch(
+          [{ sell_expired: 1 }, { portfolio: 1 }],
+          secrets.DERIV_TOKEN,
+          secrets.DERIV_APP_ID
+        );
         const contracts = portRes?.portfolio?.contracts || [];
         if (contracts.length) {
           const sellReqs = contracts.map((c) => ({ sell: Number(c.contract_id), price: 0 }));
-          await derivEdgeBatch(sellReqs, secrets.DERIV_TOKEN);
+          await derivEdgeBatch(sellReqs, secrets.DERIV_TOKEN, secrets.DERIV_APP_ID);
           reports.push(`Closed ${contracts.length} open Deriv contract(s).`);
         } else {
           reports.push('Deriv Demo: No open positions.');
@@ -623,7 +677,7 @@ async function handleMessage(message, env) {
       const reports = [];
 
       if (secrets.DERIV_TOKEN) {
-        const [balRes] = await derivEdgeBatch([{ balance: 1 }], secrets.DERIV_TOKEN);
+        const [balRes] = await derivEdgeBatch([{ balance: 1 }], secrets.DERIV_TOKEN, secrets.DERIV_APP_ID);
         const eq = Number(balRes.balance?.balance || 0);
         const derivAcct = accounts.find((a) => a.assetClass === 'deriv');
         const hwm = derivAcct ? Number(derivAcct.highWaterMark) : 10000;
@@ -683,7 +737,7 @@ async function handleMessage(message, env) {
         await putJson(kv, 'signals', signals);
 
         if (params.auto_execute === 'true' && saved.assetClass === 'deriv' && secrets.DERIV_TOKEN) {
-          const execReport = await executeDerivEdge(secrets.DERIV_TOKEN, saved, params);
+          const execReport = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, saved, params);
           saved.status = 'executed';
           await putJson(kv, 'signals', signals);
           await tgApi(token, 'editMessageText', {
@@ -778,7 +832,7 @@ async function handleCallback(cq, env) {
         if (!secrets.DERIV_TOKEN) {
           throw new Error('Missing DERIV_TOKEN. Save it once via /setkey DERIV_TOKEN <your_deriv_token>');
         }
-        const report = await executeDerivEdge(secrets.DERIV_TOKEN, sig, params);
+        const report = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, sig, params);
         sig.status = 'executed';
         await putJson(kv, 'signals', signals);
         await tgApi(token, 'sendMessage', {
