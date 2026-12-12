@@ -1,0 +1,15 @@
+{
+  "name": "alpha-trading-desk",
+  "account_id": "011cd5b66f9771a033e3e1b2b2bd283c",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "ADMIN_ID": "8380432972"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "DESK_KV",
+      "id": "7aee186fda95436293f852536a6c63d2"
+    }
+  ]
+}
