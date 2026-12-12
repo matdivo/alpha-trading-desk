@@ -362,12 +362,11 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
     const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
 
     const desiredMult = Number(params.deriv_multiplier || 50);
-    let mult = desiredMult;
+    let mult = sig.symbol.startsWith('cry') ? 20 : desiredMult;
     try {
       const contractsRes = await sendAndWait({
         contracts_for: sig.symbol,
         currency: 'USD',
-        product_type: 'basic',
       });
       const available = contractsRes.contracts_for?.available || [];
       const multContract = available.find((c) => c.contract_type === 'MULTUP');
@@ -378,8 +377,7 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
         );
       }
     } catch {
-      if (sig.symbol.startsWith('R_') || sig.symbol.startsWith('1HZ')) mult = 80;
-      else if (sig.symbol.startsWith('cry')) mult = 20;
+      mult = sig.symbol.startsWith('cry') ? 20 : 50;
     }
 
     const entry = Number(sig.entryPrice);
@@ -398,7 +396,7 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
         basis: 'stake',
         contract_type: contractType,
         currency: 'USD',
-        symbol: sig.symbol,
+        underlying_symbol: sig.symbol,
         multiplier: mult,
         limit_order: {
           stop_loss: slDollars,
