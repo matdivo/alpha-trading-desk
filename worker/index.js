@@ -1,23 +1,25 @@
 const DEFAULT_PARAMS = {
-  risk_pct: '1.25',
-  max_open_trades: '3',
-  max_daily_loss_pct: '3.75',
-  early_cut_loss_pct: '60',
+  risk_pct: '16.44',
+  max_open_trades: '8',
+  max_total_exposure_pct: '44.44',
+  max_daily_loss_pct: '7.50',
+  early_cut_loss_pct: '45',
+  breakeven_lock_rr: '1.0',
   profit_harvest_rr: '1.8',
-  min_rr: '2.6',
-  min_confidence: '76',
+  min_rr: '1.6',
+  min_confidence: '44',
   sweep_ratio: '0.50',
   auto_execute: 'true',
   gemini_model: 'gemini-3.5-flash-lite',
-  ema_fast: '50',
+  ema_fast: '44',
   ema_slow: '200',
   rsi_long_max: '42',
   rsi_short_min: '58',
-  min_adx: '22',
+  min_adx: '16',
   deriv_multiplier: '100',
-  deriv_contract_mode: 'hybrid', // 'hybrid' | 'multiplier' | 'options'
-  deriv_fallback_focus: 'true',  // Focuses on 24/7 Synthetics/CrashBoom/Crypto when primary scan is quiet
-  extensive_scan: 'true',        // Scans both 1H and 15M timeframes
+  deriv_contract_mode: 'hybrid',
+  deriv_fallback_focus: 'true',
+  extensive_scan: 'true',
   cooldown_hours: '4',
 };
 
@@ -536,19 +538,50 @@ async function evaluateSetup(snapshot, params, geminiKey, riskState = {}) {
   };
 }
 
+async function getCachedContractsFor(sendAndWait, symbol, kv = null) {
+  const cacheKey = `SPEC_${symbol}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (kv) {
+    const cached = await getJson(kv, cacheKey, null);
+    if (cached && Array.isArray(cached.available) && nowSec - Number(cached.ts || 0) < 86400) {
+      return cached.available;
+    }
+  }
+
+  let available = [];
+  try {
+    const contractsRes = await sendAndWait({ contracts_for: symbol });
+    available = contractsRes.contracts_for?.available || [];
+  } catch {
+    available = [];
+  }
+  if (!available.length) {
+    try {
+      const pubRes = await openPublicWsBatch([{ contracts_for: symbol }]);
+      available = pubRes[0]?.contracts_for?.available || [];
+    } catch {
+      available = [];
+    }
+  }
+
+  if (kv && available.length) {
+    await putJson(kv, cacheKey, { ts: nowSec, available });
+  }
+  return available;
+}
+
 async function executeDerivEdge(derivToken, derivAppId, sig, params, kv = null) {
   return runDerivOtpSession(derivToken, derivAppId, kv, async (sendAndWait) => {
     const balRes = await sendAndWait({ balance: 1 });
     const equity = Number(balRes.balance?.balance || 0);
 
-    // Check Daily Drawdown Circuit Breaker & Max Concurrent Open Positions
     await sendAndWait({ sell_expired: 1 }).catch(() => {});
     const portRes = await sendAndWait({ portfolio: 1 });
     const openContracts = portRes?.portfolio?.contracts || [];
     const maxOpen = Number(params.max_open_trades || 3);
 
     if (openContracts.length >= maxOpen) {
-      throw new Error(`Exposure Guard: ${openContracts.length}/${maxOpen} open contracts active. Waiting for slot.`);
+      throw new Error(`Exposure Guard: ${openContracts.length}/${maxOpen} open contracts active.`);
     }
 
     if (kv) {
@@ -560,39 +593,35 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params, kv = null) 
         await putJson(kv, 'risk_state', riskState);
       } else {
         const ddPct = ((riskState.dailyStartEquity - equity) / riskState.dailyStartEquity) * 100;
-        const maxDd = Number(params.max_daily_loss_pct || 3.75);
+        const maxDd = Number(params.max_daily_loss_pct || 7.5);
         if (ddPct >= maxDd) {
           throw new Error(`Daily Drawdown Circuit Breaker Active: -${ddPct.toFixed(2)}% >= ${maxDd}% limit.`);
         }
       }
     }
 
-    const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
+    // Enforce total portfolio exposure ceiling across all open contracts
+    const currentOpenStake = openContracts.reduce((sum, c) => sum + Number(c.buy_price || 0), 0);
+    const maxExposurePct = Number(params.max_total_exposure_pct || 10.5);
+    const maxTotalDollars = equity * (maxExposurePct / 100.0);
+    const remainingBudget = Math.max(0, maxTotalDollars - currentOpenStake);
+
+    if (remainingBudget < 1.0) {
+      throw new Error(`Portfolio Exposure Ceiling Reached: $${currentOpenStake.toFixed(2)} / $${maxTotalDollars.toFixed(2)} (${maxExposurePct}%).`);
+    }
+
+    const rawStake = equity * (sig.riskPct / 100.0);
+    const stake = Number(Math.min(remainingBudget, Math.max(1.0, rawStake)).toFixed(2));
     const requestedEngine = String(sig.contractMode || params.deriv_contract_mode || 'multiplier').toLowerCase();
     const pillar = getAssetPillar(sig.symbol);
 
-    let available = [];
-    try {
-      const contractsRes = await sendAndWait({ contracts_for: sig.symbol });
-      available = contractsRes.contracts_for?.available || [];
-    } catch {
-      available = [];
-    }
-    if (!available.length) {
-      try {
-        const pubRes = await openPublicWsBatch([{ contracts_for: sig.symbol }]);
-        available = pubRes[0]?.contracts_for?.available || [];
-      } catch {
-        available = [];
-      }
-    }
+    const available = await getCachedContractsFor(sendAndWait, sig.symbol, kv);
 
     const desiredOptType = sig.direction === 'LONG' ? 'CALL' : 'PUT';
     const optContract =
       available.find((c) => c.contract_type === desiredOptType) ||
       available.find((c) => c.contract_type === (sig.direction === 'LONG' ? 'CALLE' : 'PUTE'));
 
-    // Engine A: Digital Options (CALL / PUT Rise/Fall)
     if (requestedEngine === 'options' && optContract) {
       const desiredSec = sig.timeframe === '15M' ? 900 : 3600;
       const durSpec = chooseValidOptionDuration(optContract, desiredSec);
@@ -616,7 +645,6 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params, kv = null) 
       ].join('\n');
     }
 
-    // Engine B: Multipliers with smart defaults + self-healing multiplier range retry
     const fallbackNote =
       requestedEngine === 'options' && !optContract
         ? ' (Auto-routed to Multiplier: Options not offered on symbol)'
@@ -694,7 +722,6 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params, kv = null) 
   });
 }
 
-// Active Loss-Shortening & Profit-Lock Manager
 async function manageOpenPositions(chatId, env, notifyIfQuiet = false) {
   const token = env.TG_BOT_TOKEN;
   const kv = env.DESK_KV;
@@ -702,22 +729,30 @@ async function manageOpenPositions(chatId, env, notifyIfQuiet = false) {
   if (!secrets.DERIV_TOKEN) return;
 
   const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
-  const earlyCutPct = Number(params.early_cut_loss_pct || 60);
+  const earlyCutPct = Number(params.early_cut_loss_pct || 45);
+  const beLockRr = Number(params.breakeven_lock_rr || 1.0);
   const harvestRr = Number(params.profit_harvest_rr || 1.8);
   const riskState = await getJson(kv, 'risk_state', { consecutiveLosses: 0, harvestedProfit: 0, lossesShortened: 0 });
+  const peaks = await getJson(kv, 'contract_peaks', {});
 
   const actions = await runDerivOtpSession(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, kv, async (sendAndWait) => {
     await sendAndWait({ sell_expired: 1 }).catch(() => {});
     const portRes = await sendAndWait({ portfolio: 1 });
     const contracts = portRes?.portfolio?.contracts || [];
+    const activeIds = new Set(contracts.map((c) => String(c.contract_id)));
+    for (const k of Object.keys(peaks)) {
+      if (!activeIds.has(k)) delete peaks[k];
+    }
+
     const logs = [];
     const nowSec = Math.floor(Date.now() / 1000);
 
     for (const c of contracts) {
       const cType = String(c.contract_type || '');
-      if (!cType.startsWith('MULT')) continue; // Options auto-settle at exact expiry
+      if (!cType.startsWith('MULT')) continue;
 
       const cid = Number(c.contract_id);
+      const cidKey = String(cid);
       const pocRes = await sendAndWait({ proposal_open_contract: 1, contract_id: cid });
       const poc = pocRes?.proposal_open_contract;
       if (!poc || poc.is_sold) continue;
@@ -727,40 +762,55 @@ async function manageOpenPositions(chatId, env, notifyIfQuiet = false) {
       const slDollar = Number(poc.limit_order?.stop_loss?.order_amount || buyPrice * 0.5);
       const ageHours = (nowSec - Number(poc.purchase_time || nowSec)) / 3600;
 
-      // 1. Profit Lock: Harvest gains once unrealized profit >= harvestRr * initial SL risk
+      const prevPeak = Number(peaks[cidKey] || 0);
+      if (profit > prevPeak) peaks[cidKey] = profit;
+      const peakProfit = Math.max(prevPeak, profit);
+
+      // 1. Full Profit Harvest at >= 1.8R
       if (slDollar > 0 && profit >= slDollar * harvestRr) {
         await sendAndWait({ sell: cid, price: 0 });
+        delete peaks[cidKey];
         riskState.consecutiveLosses = 0;
         riskState.harvestedProfit = Number(((riskState.harvestedProfit || 0) + profit).toFixed(2));
-        logs.push(`PROFIT LOCKED: Closed #${cid} ${poc.underlying} at +$${profit.toFixed(2)} (>= ${harvestRr}R target)`);
+        logs.push(`PROFIT HARVESTED: Closed #${cid} ${poc.underlying} at +$${profit.toFixed(2)} (>= ${harvestRr}R)`);
         continue;
       }
 
-      // 2. Loss Shortener: Cut deep drawdown (> earlyCutPct% of stake) or stale losing trade (> 18h) early
-      const lossPctOfStake = buyPrice > 0 && profit < 0 ? (Math.abs(profit) / buyPrice) * 100 : 0;
-      if (lossPctOfStake >= earlyCutPct || (ageHours >= 18 && profit < 0)) {
+      // 2. Breakeven + Trailing Ratchet: once peak hit >= 1.0R, never let it turn red
+      if (slDollar > 0 && peakProfit >= slDollar * beLockRr && profit <= slDollar * 0.15) {
         await sendAndWait({ sell: cid, price: 0 });
+        delete peaks[cidKey];
+        riskState.consecutiveLosses = 0;
+        riskState.harvestedProfit = Number(((riskState.harvestedProfit || 0) + Math.max(0, profit)).toFixed(2));
+        logs.push(`BREAKEVEN RATCHET: Protected #${cid} ${poc.underlying} at +$${profit.toFixed(2)} after +$${peakProfit.toFixed(2)} peak`);
+        continue;
+      }
+
+      // 3. Precision Loss-Shortener: cut at -45% of stake or 12h stalled underwater
+      const lossPctOfStake = buyPrice > 0 && profit < 0 ? (Math.abs(profit) / buyPrice) * 100 : 0;
+      if (lossPctOfStake >= earlyCutPct || (ageHours >= 12 && profit < 0)) {
+        await sendAndWait({ sell: cid, price: 0 });
+        delete peaks[cidKey];
         riskState.consecutiveLosses = Number(riskState.consecutiveLosses || 0) + 1;
         riskState.lossesShortened = Number(riskState.lossesShortened || 0) + 1;
-        logs.push(
-          `LOSS SHORTENED: Cut #${cid} ${poc.underlying} at -$${Math.abs(profit).toFixed(2)} (${lossPctOfStake.toFixed(0)}% of stake | Age ${ageHours.toFixed(1)}h)`
-        );
+        logs.push(`LOSS SHORTENED: Cut #${cid} ${poc.underlying} at -$${Math.abs(profit).toFixed(2)} (${lossPctOfStake.toFixed(0)}% of stake | ${ageHours.toFixed(1)}h)`);
       }
     }
     return logs;
   });
 
   await putJson(kv, 'risk_state', riskState);
+  await putJson(kv, 'contract_peaks', peaks);
 
   if (actions.length > 0) {
     await tgApi(token, 'sendMessage', {
       chat_id: chatId,
-      text: `ACTIVE POSITION & LOSS-SHIELD REPORT:\n` + actions.join('\n'),
+      text: `HEDGE-FUND PRECISION POSITION REPORT:\n` + actions.join('\n'),
     });
   } else if (notifyIfQuiet) {
     await tgApi(token, 'sendMessage', {
       chat_id: chatId,
-      text: `ACTIVE POSITION CHECK: All open contracts healthy (Cut-Loss: -${earlyCutPct}% | Profit-Lock: +${harvestRr}R).`,
+      text: `PRECISION POSITION CHECK: All open contracts healthy (Cut-Loss: -${earlyCutPct}% | BE Ratchet: +${beLockRr}R | Harvest: +${harvestRr}R).`,
     });
   }
 }
@@ -1481,6 +1531,33 @@ async function handleMessage(message, env, requestUrl = '') {
         reply_markup: origin
           ? { inline_keyboard: [[{ text: 'Open Live Visual Dashboard', url: dashUrl }]] }
           : undefined,
+      });
+      return;
+    }
+
+    if (text === '/precision') {
+      const params = await getJson(kv, 'params', { ...DEFAULT_PARAMS });
+      Object.assign(params, {
+        risk_pct: '3.50',
+        max_open_trades: '3',
+        max_total_exposure_pct: '10.50',
+        max_daily_loss_pct: '7.50',
+        early_cut_loss_pct: '45',
+        breakeven_lock_rr: '1.0',
+        profit_harvest_rr: '1.8',
+        min_confidence: '84',
+        min_adx: '26',
+        auto_execute: 'true',
+      });
+      await putJson(kv, 'params', params);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: [
+          'HEDGE-FUND PRECISION PROFILE ACTIVATED:',
+          '• Risk/Trade: 3.50% (Max Portfolio Exposure: 10.50% across 3 slots)',
+          '• Sniper Filter: AI Confidence >= 84% | ADX >= 26',
+          '• Execution Shield: -45% Early Loss-Cut | +1.0R Breakeven Ratchet | +1.8R Profit Harvest',
+        ].join('\n'),
       });
       return;
     }
