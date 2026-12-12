@@ -1,9 +1,7 @@
 const DEFAULT_PARAMS = {
-  risk_pct: '1.5',
-  prop_risk_pct: '0.6',
-  prop_max_daily_dd_pct: '3.0',
-  min_rr: '2.5',
-  min_confidence: '75',
+  risk_pct: '1.25',
+  min_rr: '2.6',
+  min_confidence: '76',
   sweep_ratio: '0.50',
   auto_execute: 'false',
   gemini_model: 'gemini-3.5-flash-lite',
@@ -11,20 +9,57 @@ const DEFAULT_PARAMS = {
   ema_slow: '200',
   rsi_long_max: '42',
   rsi_short_min: '58',
-  min_adx: '20',
+  min_adx: '22',
   deriv_multiplier: '50',
+  deriv_contract_mode: 'hybrid', // 'hybrid' | 'multiplier' | 'options'
+  deriv_fallback_focus: 'true',  // Focuses on 24/7 Deriv Synthetics/Crypto when primary scan has 0 setups
+  extensive_scan: 'true',        // Scans both 1H and 15M timeframes
+  cooldown_hours: '4',
 };
 
 const DERIV_PUBLIC_ENDPOINTS = [
   'https://api-core.deriv.com/options/v1/ws/public',
   'https://api.derivws.com/trading/v1/options/ws/public',
-  'https://ws.derivws.com/websockets/v3?app_id=1089',
 ];
 
-const DERIV_SYMBOLS = ['R_75', 'R_100', '1HZ75V', 'cryBTCUSD', 'cryETHUSD', 'frxXAUUSD', 'frxEURUSD'];
+// Pillar 1 & 2: 24/7 Synthetics (Volatility, 1-Second Volatility, Jump) + 24/7 Crypto
+const DERIV_247_SYMBOLS = [
+  'R_10', 'R_25', 'R_50', 'R_75', 'R_100',
+  '1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V',
+  'JD10', 'JD25', 'JD50', 'JD75', 'JD100',
+  'cryBTCUSD', 'cryETHUSD',
+];
+
+// High-liquidity 15M intraday basket (24/7)
+const DERIV_INTRADAY_15M_SYMBOLS = [
+  'R_75', 'R_100', '1HZ75V', '1HZ100V', 'JD50', 'JD75', 'cryBTCUSD', 'cryETHUSD',
+];
+
+// Pillar 3 & 4: Weekday Forex Majors + Precious Metals
+const DERIV_WEEKDAY_FX_SYMBOLS = [
+  'frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'frxAUDUSD', 'frxUSDCAD',
+  'frxXAUUSD', 'frxXAGUSD',
+];
 
 const QUANT_AUDITOR_SYSTEM =
-  'You are an institutional quantitative risk & structure auditor. A deterministic algorithm has already computed the exact entry, stop_loss (1.5x ATR), and take_profit (>= 2.5x R:R). Audit the market structure, trend alignment (ema_fast vs ema_slow), trend strength (adx14 >= 20), and RSI pullback quality. Approve valid trend-pullback setups with confidence >= 75; veto only if macro structure is broken, ADX shows dead chop (< 18), or volatility is abnormal. Return ONLY raw JSON.';
+  'You are an institutional quantitative risk & structure auditor for Deriv multi-asset markets (Synthetics, Crypto, Forex, Commodities). A deterministic algorithm has already computed exact entry, stop_loss (1.5x Wilder ATR), and take_profit (>= 2.6x R:R). Audit trend alignment (last_close vs ema_slow), EMA50 slope (ema_fast vs ema_fast_prev5), trend strength (adx14), and RSI pullback quality. Approve clean trend-pullback setups with confidence >= 76; veto if momentum is rolling over against the trade, ADX indicates dead chop (< 19), or volatility is erratic. Return ONLY raw JSON.';
+
+function getAssetPillar(symbol) {
+  if (symbol.startsWith('cry')) return 'CRYPTO';
+  if (symbol === 'frxXAUUSD' || symbol === 'frxXAGUSD') return 'COMMODITIES';
+  if (symbol.startsWith('frx')) return 'FOREX';
+  return 'SYNTHETICS';
+}
+
+function isForexMarketOpen() {
+  const now = new Date();
+  const day = now.getUTCDay(); // 0 = Sun, 6 = Sat
+  const hour = now.getUTCHours();
+  if (day === 6) return false;
+  if (day === 5 && hour >= 21) return false;
+  if (day === 0 && hour < 21) return false;
+  return true;
+}
 
 async function getJson(kv, key, fallback) {
   const raw = await kv.get(key);
@@ -60,14 +95,121 @@ function extractJson(text) {
   return JSON.parse(clean.slice(s, e + 1));
 }
 
-async function openWsSession(wsUrl, requestsList, authorizeToken = null) {
-  const resp = await fetch(wsUrl, {
-    headers: { Upgrade: 'websocket' },
-  });
-  const ws = resp.webSocket;
-  if (!ws) {
-    throw new Error(`HTTP ${resp.status} from ${wsUrl}`);
+async function openPublicWsBatch(requestsList) {
+  let lastErr = null;
+  for (const url of DERIV_PUBLIC_ENDPOINTS) {
+    try {
+      const resp = await fetch(url, { headers: { Upgrade: 'websocket' } });
+      const ws = resp.webSocket;
+      if (!ws) {
+        lastErr = new Error(`HTTP ${resp.status} from ${url}`);
+        continue;
+      }
+      ws.accept();
+
+      const results = new Array(requestsList.length).fill(null);
+      const CHUNK_SIZE = 8;
+
+      for (let offset = 0; offset < requestsList.length; offset += CHUNK_SIZE) {
+        const chunk = requestsList.slice(offset, offset + CHUNK_SIZE);
+        await new Promise((resolve) => {
+          let pending = chunk.length;
+          const timer = setTimeout(() => {
+            ws.removeEventListener('message', onMsg);
+            resolve();
+          }, 12000);
+
+          const onMsg = (evt) => {
+            try {
+              const data = JSON.parse(evt.data);
+              const idx = Number(data.req_id) - 1;
+              if (idx >= offset && idx < offset + chunk.length) {
+                results[idx] = data;
+                pending--;
+                if (pending <= 0) {
+                  clearTimeout(timer);
+                  ws.removeEventListener('message', onMsg);
+                  resolve();
+                }
+              }
+            } catch {}
+          };
+
+          ws.addEventListener('message', onMsg);
+          chunk.forEach((req, localIdx) => {
+            const globalIdx = offset + localIdx;
+            ws.send(JSON.stringify({ ...req, req_id: globalIdx + 1 }));
+          });
+        });
+      }
+
+      try { ws.close(); } catch {}
+      return results;
+    } catch (err) {
+      lastErr = err;
+    }
   }
+  throw lastErr || new Error('All Deriv public endpoints failed.');
+}
+
+async function getDerivOtpHttpUrl(derivToken, derivAppId) {
+  const authHeaders = { Authorization: `Bearer ${derivToken}` };
+  if (derivAppId) authHeaders['Deriv-App-ID'] = String(derivAppId).trim();
+
+  const acctsRes = await fetch('https://api.derivws.com/trading/v1/options/accounts', { headers: authHeaders });
+  const acctsJson = await acctsRes.json();
+  if (!acctsRes.ok) {
+    const errMsg = acctsJson.errors?.[0]?.message || JSON.stringify(acctsJson).slice(0, 180);
+    throw new Error(`Deriv Accounts API (${acctsRes.status}): ${errMsg}`);
+  }
+
+  const rawData = acctsJson.data;
+  const list = Array.isArray(rawData)
+    ? rawData
+    : Array.isArray(rawData?.accounts)
+      ? rawData.accounts
+      : rawData?.account_id || rawData?.id
+        ? [rawData]
+        : [];
+
+  let demoAcct = list.find(
+    (a) => a.account_type === 'demo' || String(a.account_id || a.id || '').startsWith('DOT')
+  );
+
+  if (!demoAcct) {
+    const createRes = await fetch('https://api.derivws.com/trading/v1/options/accounts', {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currency: 'USD', group: 'row', account_type: 'demo' }),
+    });
+    const createJson = await createRes.json();
+    if (!createRes.ok) {
+      const cErr = createJson.errors?.[0]?.message || JSON.stringify(createJson).slice(0, 180);
+      throw new Error(`Auto-create Demo Account failed (${createRes.status}): ${cErr}`);
+    }
+    demoAcct = Array.isArray(createJson.data) ? createJson.data[0] : createJson.data;
+  }
+
+  const accountId = demoAcct?.account_id || demoAcct?.id;
+  if (!accountId) throw new Error('Could not resolve Deriv Demo account_id.');
+
+  const otpRes = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${accountId}/otp`, {
+    method: 'POST',
+    headers: authHeaders,
+  });
+  const otpJson = await otpRes.json();
+  if (!otpRes.ok || !otpJson.data?.url) {
+    const errMsg = otpJson.errors?.[0]?.message || JSON.stringify(otpJson).slice(0, 180);
+    throw new Error(`Deriv OTP API (${otpRes.status}): ${errMsg}`);
+  }
+  return otpJson.data.url.replace(/^wss:\/\//i, 'https://');
+}
+
+async function runDerivOtpSession(derivToken, derivAppId, callbackFn) {
+  const otpHttpUrl = await getDerivOtpHttpUrl(derivToken, derivAppId);
+  const resp = await fetch(otpHttpUrl, { headers: { Upgrade: 'websocket' } });
+  const ws = resp.webSocket;
+  if (!ws) throw new Error(`HTTP ${resp.status} from Deriv OTP WebSocket`);
   ws.accept();
 
   const sendAndWait = (payload) =>
@@ -89,79 +231,12 @@ async function openWsSession(wsUrl, requestsList, authorizeToken = null) {
     });
 
   try {
-    if (authorizeToken) {
-      await sendAndWait({ authorize: authorizeToken });
-    }
-    const results = [];
-    for (const req of requestsList) {
-      results.push(await sendAndWait(req));
-    }
-    return results;
+    return await callbackFn(sendAndWait);
   } finally {
-    try {
-      ws.close();
-    } catch {}
+    try { ws.close(); } catch {}
   }
 }
 
-async function getDerivOtpWsUrl(derivToken, derivAppId = null) {
-  const headers = {
-    Authorization: `Bearer ${derivToken}`,
-    'Content-Type': 'application/json',
-  };
-  if (derivAppId) headers['Deriv-App-ID'] = String(derivAppId).trim();
-
-  const acctsRes = await fetch('https://api.derivws.com/trading/v1/options/accounts', { headers });
-  const acctsJson = await acctsRes.json();
-  if (!acctsRes.ok) {
-    const errMsg = acctsJson.errors?.[0]?.message || JSON.stringify(acctsJson).slice(0, 180);
-    throw new Error(`Deriv Accounts API (${acctsRes.status}): ${errMsg}`);
-  }
-  const list = Array.isArray(acctsJson.data) ? acctsJson.data : acctsJson.data?.accounts || [];
-  const demoAcct = list.find((a) => a.account_type === 'demo' || String(a.id || a.account_id).startsWith('DOT')) || list[0];
-  const accountId = demoAcct?.id || demoAcct?.account_id;
-  if (!accountId) throw new Error('No Deriv Options account found for this token.');
-
-  const otpRes = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${accountId}/otp`, {
-    method: 'POST',
-    headers,
-  });
-  const otpJson = await otpRes.json();
-  if (!otpRes.ok || !otpJson.data?.url) {
-    const errMsg = otpJson.errors?.[0]?.message || JSON.stringify(otpJson).slice(0, 180);
-    throw new Error(`Deriv OTP API (${otpRes.status}): ${errMsg}`);
-  }
-  return otpJson.data.url.replace(/^wss:\/\//i, 'https://');
-}
-
-async function derivEdgeBatch(requestsList, derivToken = null, derivAppId = null) {
-  let lastErr = null;
-
-  // 1. Try public endpoints (and direct authorize if a legacy token is passed)
-  for (const url of DERIV_PUBLIC_ENDPOINTS) {
-    try {
-      return await openWsSession(url, requestsList, derivToken);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  // 2. If authenticated call failed, try Deriv's 2026 REST OTP WebSocket flow
-  if (derivToken) {
-    try {
-      const otpHttpUrl = await getDerivOtpWsUrl(derivToken, derivAppId);
-      return await openWsSession(otpHttpUrl, requestsList, null);
-    } catch (otpErr) {
-      throw new Error(
-        `${otpErr.message} | Tip: Generate a Personal Access Token (PAT) + App ID at https://developers.deriv.com and save both via /setkey DERIV_TOKEN <pat> and /setkey DERIV_APP_ID <app_id>.`
-      );
-    }
-  }
-
-  throw lastErr || new Error('All Deriv WebSocket endpoints failed.');
-}
-
-// --- Deterministic Quantitative Indicators (EMA, RSI, ATR, ADX) ---
 function computeIndicators(candles, params) {
   const fastLen = Number(params.ema_fast || 50);
   const slowLen = Number(params.ema_slow || 200);
@@ -170,55 +245,71 @@ function computeIndicators(candles, params) {
   const lows = candles.map((c) => Number(c.low));
   const n = closes.length;
 
-  const calcEmaSeries = (arr, len) => {
+  const calcEma = (arr, len) => {
     const k = 2 / (len + 1);
     const out = [arr[0]];
-    for (let i = 1; i < arr.length; i++) {
-      out.push(arr[i] * k + out[i - 1] * (1 - k));
-    }
+    for (let i = 1; i < arr.length; i++) out.push(arr[i] * k + out[i - 1] * (1 - k));
     return out;
   };
 
-  const emaFastArr = calcEmaSeries(closes, fastLen);
-  const emaSlowArr = calcEmaSeries(closes, slowLen);
+  const emaFastArr = calcEma(closes, fastLen);
+  const emaSlowArr = calcEma(closes, slowLen);
 
-  let gains = 0;
-  let losses = 0;
-  for (let i = n - 14; i < n; i++) {
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= 14; i++) {
     const diff = closes[i] - closes[i - 1];
-    if (diff >= 0) gains += diff;
-    else losses -= diff;
+    if (diff >= 0) avgGain += diff;
+    else avgLoss -= diff;
   }
-  const rs = losses === 0 ? 100 : gains / losses;
+  avgGain /= 14;
+  avgLoss /= 14;
+  for (let i = 15; i < n; i++) {
+    const diff = closes[i] - closes[i - 1];
+    const g = diff > 0 ? diff : 0;
+    const l = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * 13 + g) / 14;
+    avgLoss = (avgLoss * 13 + l) / 14;
+  }
+  const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
   const rsi14 = 100 - 100 / (1 + rs);
 
   const trs = [];
-  const plusDMs = [];
-  const minusDMs = [];
+  const pDMs = [];
+  const mDMs = [];
   for (let i = 1; i < n; i++) {
-    const tr = Math.max(
-      highs[i] - lows[i],
-      Math.abs(highs[i] - closes[i - 1]),
-      Math.abs(lows[i] - closes[i - 1])
-    );
-    const upMove = highs[i] - highs[i - 1];
-    const downMove = lows[i - 1] - lows[i];
-    trs.push(tr);
-    plusDMs.push(upMove > downMove && upMove > 0 ? upMove : 0);
-    minusDMs.push(downMove > upMove && downMove > 0 ? downMove : 0);
+    trs.push(Math.max(highs[i] - lows[i], Math.abs(highs[i] - closes[i - 1]), Math.abs(lows[i] - closes[i - 1])));
+    const up = highs[i] - highs[i - 1];
+    const dn = lows[i - 1] - lows[i];
+    pDMs.push(up > dn && up > 0 ? up : 0);
+    mDMs.push(dn > up && dn > 0 ? dn : 0);
   }
 
-  const sliceStart = Math.max(0, trs.length - 14);
-  const atr14 = trs.slice(sliceStart).reduce((a, b) => a + b, 0) / 14;
-  const pDM14 = plusDMs.slice(sliceStart).reduce((a, b) => a + b, 0) / 14;
-  const mDM14 = minusDMs.slice(sliceStart).reduce((a, b) => a + b, 0) / 14;
-  const pDI = atr14 > 0 ? (pDM14 / atr14) * 100 : 0;
-  const mDI = atr14 > 0 ? (mDM14 / atr14) * 100 : 0;
-  const adx14 = pDI + mDI > 0 ? (Math.abs(pDI - mDI) / (pDI + mDI)) * 100 : 0;
+  let smTR = trs.slice(0, 14).reduce((a, b) => a + b, 0);
+  let smPDM = pDMs.slice(0, 14).reduce((a, b) => a + b, 0);
+  let smMDM = mDMs.slice(0, 14).reduce((a, b) => a + b, 0);
+  const dxList = [];
+
+  for (let i = 14; i < trs.length; i++) {
+    smTR = smTR - smTR / 14 + trs[i];
+    smPDM = smPDM - smPDM / 14 + pDMs[i];
+    smMDM = smMDM - smMDM / 14 + mDMs[i];
+    const pDI = smTR > 0 ? (smPDM / smTR) * 100 : 0;
+    const mDI = smTR > 0 ? (smMDM / smTR) * 100 : 0;
+    const dx = pDI + mDI > 0 ? (Math.abs(pDI - mDI) / (pDI + mDI)) * 100 : 0;
+    dxList.push(dx);
+  }
+
+  const atr14 = smTR / 14;
+  let adx14 = dxList.slice(0, 14).reduce((a, b) => a + b, 0) / 14;
+  for (let i = 14; i < dxList.length; i++) {
+    adx14 = (adx14 * 13 + dxList[i]) / 14;
+  }
 
   return {
     last_close: Number(closes[n - 1].toFixed(5)),
     ema_fast: Number(emaFastArr[n - 1].toFixed(5)),
+    ema_fast_prev5: Number(emaFastArr[Math.max(0, n - 6)].toFixed(5)),
     ema_slow: Number(emaSlowArr[n - 1].toFixed(5)),
     rsi14: Number(rsi14.toFixed(2)),
     atr14: Number(atr14.toFixed(5)),
@@ -227,7 +318,7 @@ function computeIndicators(candles, params) {
 }
 
 function buildDeterministicLevels(snapshot, params) {
-  const minRr = Math.max(2.5, Number(params.min_rr || 2.5));
+  const minRr = Math.max(2.6, Number(params.min_rr || 2.6));
   const entry = Number(snapshot.last_close);
   const atr = Number(snapshot.atr14);
   const emaFast = Number(snapshot.ema_fast);
@@ -236,34 +327,39 @@ function buildDeterministicLevels(snapshot, params) {
 
   const isLong = entry > emaSlow && emaFast >= emaSlow && rsi <= 52;
   const isShort = entry < emaSlow && emaFast <= emaSlow && rsi >= 48;
-
   if (!isLong && !isShort) return null;
 
   const stopDist = atr * 1.5;
   const tpDist = stopDist * minRr;
 
-  if (isLong) {
-    return {
-      direction: 'LONG',
-      entry: Number(entry.toFixed(5)),
-      stopLoss: Number((entry - stopDist).toFixed(5)),
-      takeProfit: Number((entry + tpDist).toFixed(5)),
-      rrRatio: minRr,
-    };
-  }
-  return {
-    direction: 'SHORT',
-    entry: Number(entry.toFixed(5)),
-    stopLoss: Number((entry + stopDist).toFixed(5)),
-    takeProfit: Number((entry - tpDist).toFixed(5)),
-    rrRatio: minRr,
-  };
+  return isLong
+    ? {
+        direction: 'LONG',
+        entry: Number(entry.toFixed(5)),
+        stopLoss: Number((entry - stopDist).toFixed(5)),
+        takeProfit: Number((entry + tpDist).toFixed(5)),
+        rrRatio: minRr,
+      }
+    : {
+        direction: 'SHORT',
+        entry: Number(entry.toFixed(5)),
+        stopLoss: Number((entry + stopDist).toFixed(5)),
+        takeProfit: Number((entry - tpDist).toFixed(5)),
+        rrRatio: minRr,
+      };
+}
+
+function resolveContractEngine(snapshot, params) {
+  const modeSetting = String(snapshot.contract_mode || params.deriv_contract_mode || 'hybrid').toLowerCase();
+  if (modeSetting === 'options') return 'options';
+  if (modeSetting === 'multiplier') return 'multiplier';
+  // Hybrid routing: strong sustained trends (ADX >= 25) -> Multipliers (uncapped 1:2.6 R:R); moderate trends -> Options
+  return Number(snapshot.adx14 || 0) >= 25 ? 'multiplier' : 'options';
 }
 
 async function callGemini(geminiKey, modelName, systemPrompt, userPrompt) {
   const modelsToTry = [modelName, 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
   let lastErr = null;
-
   for (const m of [...new Set(modelsToTry)]) {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,
@@ -277,9 +373,7 @@ async function callGemini(geminiKey, modelName, systemPrompt, userPrompt) {
       }
     );
     const data = await res.json();
-    if (res.ok) {
-      return extractJson(data.candidates?.[0]?.content?.parts?.[0]?.text || '');
-    }
+    if (res.ok) return extractJson(data.candidates?.[0]?.content?.parts?.[0]?.text || '');
     lastErr = new Error(`Gemini (${m}) HTTP ${res.status}: ${data.error?.message || JSON.stringify(data).slice(0, 180)}`);
     if (res.status !== 404) throw lastErr;
   }
@@ -287,12 +381,9 @@ async function callGemini(geminiKey, modelName, systemPrompt, userPrompt) {
 }
 
 async function evaluateSetup(snapshot, params, geminiKey) {
-  const minConf = Number(params.min_confidence || 75);
+  const minConf = Number(params.min_confidence || 76);
   const geminiModel = params.gemini_model || 'gemini-3.5-flash-lite';
-  const baseRisk =
-    snapshot.asset_class === 'propfirm'
-      ? Number(params.prop_risk_pct || 0.6)
-      : Number(params.risk_pct || 1.5);
+  const baseRisk = Number(params.risk_pct || 1.25);
 
   const levels = buildDeterministicLevels(snapshot, params);
   if (!levels) {
@@ -302,22 +393,24 @@ async function evaluateSetup(snapshot, params, geminiKey) {
     };
   }
 
+  const engine = resolveContractEngine(snapshot, params);
   const audit = await callGemini(
     geminiKey,
     geminiModel,
     QUANT_AUDITOR_SYSTEM,
-    `Telemetry: ${JSON.stringify(snapshot)}\nCalculated Levels (1.5x ATR Stop, ${levels.rrRatio}x R:R): ${JSON.stringify(levels)}\nReturn ONLY JSON: {"approved":boolean,"confidence":number,"thesis":"2 concise sentences explaining trend, pullback, and R:R edge"}`
+    `Pillar: ${getAssetPillar(snapshot.symbol)} | Engine: ${engine.toUpperCase()}\nTelemetry: ${JSON.stringify(snapshot)}\nCalculated Levels (1.5x ATR Stop, ${levels.rrRatio}x R:R): ${JSON.stringify(levels)}\nReturn ONLY JSON: {"approved":boolean,"confidence":number,"thesis":"2 concise sentences explaining trend slope, pullback edge, and R:R"}`
   );
 
   if (!audit.approved || Number(audit.confidence) < minConf) {
     return {
       approved: false,
-      reason: `AI Risk Filter (${audit.confidence || 0}%): ${audit.thesis || 'Unfavorable market structure.'}`,
+      reason: `AI Risk Filter (${audit.confidence || 0}%): ${audit.thesis || 'Unfavorable structure.'}`,
     };
   }
 
   return {
     approved: true,
+    engine,
     direction: levels.direction,
     entry: levels.entry,
     stopLoss: levels.stopLoss,
@@ -328,46 +421,38 @@ async function evaluateSetup(snapshot, params, geminiKey) {
 }
 
 async function executeDerivEdge(derivToken, derivAppId, sig, params) {
-  const otpHttpUrl = await getDerivOtpWsUrl(derivToken, derivAppId);
-  const resp = await fetch(otpHttpUrl, {
-    headers: { Upgrade: 'websocket' },
-  });
-  const ws = resp.webSocket;
-  if (!ws) {
-    throw new Error(`HTTP ${resp.status} from ${otpHttpUrl}`);
-  }
-  ws.accept();
-
-  const sendAndWait = (payload) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Deriv WS timeout (12s)')), 12000);
-      const onMsg = (evt) => {
-        clearTimeout(timer);
-        ws.removeEventListener('message', onMsg);
-        try {
-          const data = JSON.parse(evt.data);
-          if (data.error) reject(new Error(data.error.message || JSON.stringify(data.error)));
-          else resolve(data);
-        } catch (e) {
-          reject(e);
-        }
-      };
-      ws.addEventListener('message', onMsg);
-      ws.send(JSON.stringify(payload));
-    });
-
-  try {
+  return runDerivOtpSession(derivToken, derivAppId, async (sendAndWait) => {
     const balRes = await sendAndWait({ balance: 1 });
     const equity = Number(balRes.balance?.balance || 0);
     const stake = Number(Math.max(1.0, equity * (sig.riskPct / 100.0)).toFixed(2));
+    const engine = String(sig.contractMode || 'multiplier').toLowerCase();
+    const pillar = getAssetPillar(sig.symbol);
 
+    // Engine A: Digital Options (CALL / PUT Rise/Fall)
+    if (engine === 'options') {
+      const optType = sig.direction === 'LONG' ? 'CALL' : 'PUT';
+      const durationMins = sig.timeframe === '15M' ? 15 : 60;
+      const buyRes = await sendAndWait({
+        buy: 1,
+        price: stake,
+        parameters: {
+          amount: stake,
+          basis: 'stake',
+          contract_type: optType,
+          currency: 'USD',
+          underlying_symbol: sig.symbol,
+          duration: durationMins,
+          duration_unit: 'm',
+        },
+      });
+      return `[DERIV ${pillar} OPTIONS] Opened ${optType} ${sig.symbol} (${durationMins}m) | Equity: $${equity.toFixed(2)} | Stake: $${stake} | Contract #${buyRes.buy?.contract_id}`;
+    }
+
+    // Engine B: Multipliers (MULTUP / MULTDOWN with 1:2.6 R:R SL/TP)
     const desiredMult = Number(params.deriv_multiplier || 50);
     let mult = sig.symbol.startsWith('cry') ? 20 : desiredMult;
     try {
-      const contractsRes = await sendAndWait({
-        contracts_for: sig.symbol,
-        currency: 'USD',
-      });
+      const contractsRes = await sendAndWait({ contracts_for: sig.symbol, currency: 'USD' });
       const available = contractsRes.contracts_for?.available || [];
       const multContract = available.find((c) => c.contract_type === 'MULTUP');
       if (multContract?.multiplier_range?.length) {
@@ -382,10 +467,10 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
 
     const entry = Number(sig.entryPrice);
     const stopPct = entry > 0 ? Math.abs(entry - Number(sig.stopLoss)) / entry : 0.01;
-    const tpPct = entry > 0 ? Math.abs(Number(sig.takeProfit) - entry) / entry : 0.025;
+    const tpPct = entry > 0 ? Math.abs(Number(sig.takeProfit) - entry) / entry : 0.026;
 
     const slDollars = Number(Math.min(stake * 0.95, Math.max(1.0, stake * stopPct * mult)).toFixed(2));
-    const tpDollars = Number(Math.max(slDollars * Number(params.min_rr || 2.5), stake * tpPct * mult).toFixed(2));
+    const tpDollars = Number(Math.max(slDollars * Number(params.min_rr || 2.6), stake * tpPct * mult).toFixed(2));
     const contractType = sig.direction === 'LONG' ? 'MULTUP' : 'MULTDOWN';
 
     const buyRes = await sendAndWait({
@@ -405,12 +490,8 @@ async function executeDerivEdge(derivToken, derivAppId, sig, params) {
       },
     });
 
-    return `[DERIV_DEMO] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +$${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
-  } finally {
-    try {
-      ws.close();
-    } catch {}
-  }
+    return `[DERIV ${pillar} MULTIPLIER] Opened ${contractType} ${sig.symbol} | Equity: $${equity.toFixed(2)} | Stake: $${stake} (x${mult}) | SL: -$${slDollars} / TP: +$${tpDollars} | Contract #${buyRes.buy?.contract_id}`;
+  });
 }
 
 async function dispatchGitHub(ghPat, rawRepo, mode, payload) {
@@ -438,6 +519,294 @@ async function dispatchGitHub(ghPat, rawRepo, mode, payload) {
   }
 }
 
+async function processSignalSnapshot(snapshot, chatId, env, isAutoCron = false) {
+  const token = env.TG_BOT_TOKEN;
+  const kv = env.DESK_KV;
+  const secrets = await getJson(kv, 'secrets', {});
+  if (!secrets.GEMINI_KEY) throw new Error('Missing GEMINI_KEY.');
+
+  const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+  const decision = await evaluateSetup(snapshot, params, secrets.GEMINI_KEY);
+
+  if (!decision.approved) {
+    if (!isAutoCron) {
+      await tgApi(token, 'sendMessage', { chat_id: chatId, text: `FILTERED:\n${decision.reason}` });
+    }
+    return null;
+  }
+
+  const signals = await getJson(kv, 'signals', []);
+  const pillar = getAssetPillar(snapshot.symbol);
+  const saved = {
+    id: signals.length + 1,
+    assetClass: 'deriv',
+    pillar,
+    symbol: snapshot.symbol,
+    timeframe: snapshot.timeframe || '1H',
+    contractMode: decision.engine,
+    direction: decision.direction,
+    entryPrice: decision.entry,
+    stopLoss: decision.stopLoss,
+    takeProfit: decision.takeProfit,
+    riskPct: decision.riskPct,
+    reasoning: decision.reasoning,
+    status: params.auto_execute === 'true' ? 'executing' : 'pending',
+    createdAt: Math.floor(Date.now() / 1000),
+  };
+  signals.push(saved);
+  await putJson(kv, 'signals', signals);
+
+  if (params.auto_execute === 'true' && secrets.DERIV_TOKEN) {
+    const execReport = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, saved, params);
+    saved.status = 'executed';
+    await putJson(kv, 'signals', signals);
+    await tgApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `AUTO-EXECUTED #${saved.id}:\n${execReport}\n\n${saved.reasoning}`,
+    });
+    return saved;
+  }
+
+  await tgApi(token, 'sendMessage', {
+    chat_id: chatId,
+    text: [
+      `${isAutoCron ? 'CRON ' : ''}SIGNAL #${saved.id} APPROVED [${pillar} | ${saved.contractMode.toUpperCase()} | ${saved.timeframe}]`,
+      `${saved.symbol} ${saved.direction} | Risk: ${saved.riskPct}%`,
+      `Entry: ${saved.entryPrice} | SL: ${saved.stopLoss} | TP: ${saved.takeProfit}`,
+      ``,
+      saved.reasoning,
+    ].join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: `Execute ${saved.contractMode.toUpperCase()}`, callback_data: `exec:${saved.id}` },
+          { text: 'Reject', callback_data: `rej:${saved.id}` },
+        ],
+      ],
+    },
+  });
+  return saved;
+}
+
+async function runDerivEdgeScan(chatId, env, silentIfEmpty = false) {
+  const token = env.TG_BOT_TOKEN;
+  const kv = env.DESK_KV;
+  const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+  const rsiLong = Number(params.rsi_long_max || 42);
+  const rsiShort = Number(params.rsi_short_min || 58);
+  const minAdx = Number(params.min_adx || 22);
+  const cooldownSec = Number(params.cooldown_hours || 4) * 3600;
+  const extensive = String(params.extensive_scan || 'true') === 'true';
+  const fallbackFocus = String(params.deriv_fallback_focus || 'true') === 'true';
+
+  const fxOpen = isForexMarketOpen();
+  const h1Symbols = fxOpen ? [...DERIV_247_SYMBOLS, ...DERIV_WEEKDAY_FX_SYMBOLS] : [...DERIV_247_SYMBOLS];
+
+  const scanTargets = h1Symbols.map((sym) => ({ sym, tf: '1H', gran: 3600 }));
+  if (extensive) {
+    for (const sym of DERIV_INTRADAY_15M_SYMBOLS) {
+      scanTargets.push({ sym, tf: '15M', gran: 900 });
+    }
+  }
+
+  let statusMsgId = null;
+  if (!silentIfEmpty) {
+    const sent = await tgApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `Scanning ${scanTargets.length} Deriv feeds across Synthetics, Crypto${fxOpen ? ', Forex & Metals' : ' (FX weekend closed)'}...`,
+    });
+    statusMsgId = sent.result?.message_id;
+  }
+
+  const candleRequests = scanTargets.map((t) => ({
+    ticks_history: t.sym,
+    adjust_start_time: 1,
+    count: 220,
+    end: 'latest',
+    granularity: t.gran,
+    style: 'candles',
+  }));
+
+  const responses = await openPublicWsBatch(candleRequests);
+  const existingSignals = await getJson(kv, 'signals', []);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const computedList = [];
+  for (let i = 0; i < scanTargets.length; i++) {
+    const { sym, tf } = scanTargets[i];
+    const candles = responses[i]?.candles || [];
+    if (candles.length < 200) continue;
+    const ind = computeIndicators(candles, params);
+    computedList.push({ sym, tf, pillar: getAssetPillar(sym), ind });
+  }
+
+  const findMatches = (longMax, shortMin, adxFloor, requireSlope) => {
+    const out = [];
+    for (const item of computedList) {
+      const { sym, tf, ind } = item;
+      const slopeUp = ind.ema_fast >= ind.ema_fast_prev5;
+      const bullish =
+        ind.last_close > ind.ema_slow &&
+        ind.ema_fast >= ind.ema_slow &&
+        (!requireSlope || slopeUp) &&
+        ind.adx14 >= adxFloor &&
+        ind.rsi14 <= longMax;
+
+      const bearish =
+        ind.last_close < ind.ema_slow &&
+        ind.ema_fast <= ind.ema_slow &&
+        (!requireSlope || !slopeUp) &&
+        ind.adx14 >= adxFloor &&
+        ind.rsi14 >= shortMin;
+
+      if (bullish || bearish) {
+        const tagKey = `${sym}_${tf}`;
+        const recentSame = existingSignals.some(
+          (s) =>
+            `${s.symbol}_${s.timeframe || '1H'}` === tagKey &&
+            s.status !== 'rejected' &&
+            nowSec - Number(s.createdAt || 0) < cooldownSec
+        );
+        if (!recentSame) out.push(item);
+      }
+    }
+    return out.sort((a, b) => b.ind.adx14 - a.ind.adx14).slice(0, 3);
+  };
+
+  let matches = findMatches(rsiLong, rsiShort, minAdx, true);
+  let usedFallback = false;
+
+  if (matches.length === 0 && fallbackFocus) {
+    matches = findMatches(Math.max(rsiLong, 47), Math.min(rsiShort, 53), Math.min(minAdx, 20), false);
+    if (matches.length > 0) usedFallback = true;
+  }
+
+  for (const m of matches) {
+    const snap = {
+      asset_class: 'deriv',
+      symbol: m.sym,
+      timeframe: m.tf,
+      ...m.ind,
+    };
+    if (silentIfEmpty) {
+      await processSignalSnapshot(snap, chatId, env, true);
+    } else {
+      const enginePreview = resolveContractEngine(snap, params).toUpperCase();
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: `${usedFallback ? 'DERIV 24/7 FOCUS ' : ''}SETUP [${m.pillar} | ${enginePreview}]: ${m.sym} (${m.tf})\n/eval ${JSON.stringify(snap)}`,
+      });
+    }
+  }
+
+  if (!silentIfEmpty && statusMsgId) {
+    const topRanked = [...computedList]
+      .sort((a, b) => b.ind.adx14 - a.ind.adx14)
+      .slice(0, 10)
+      .map((x) => {
+        const dir = x.ind.ema_fast >= x.ind.ema_slow ? 'UP' : 'DN';
+        return `${x.sym} [${x.tf}]: ${dir} | RSI ${x.ind.rsi14} | ADX ${x.ind.adx14}`;
+      });
+
+    await tgApi(token, 'editMessageText', {
+      chat_id: chatId,
+      message_id: statusMsgId,
+      text: [
+        `DERIV 4-PILLAR SCAN (${computedList.length}/${scanTargets.length} feeds | FX/Metals: ${fxOpen ? 'OPEN' : 'WEEKEND-24/7'}):`,
+        'Top Trend Strength (ADX):',
+        ...topRanked,
+        '',
+        matches.length > 0
+          ? `${matches.length} setup(s) found${usedFallback ? ' via Deriv 24/7 Focus Mode' : ''}!`
+          : 'No pullback setups met thresholds right now.',
+      ].join('\n'),
+    });
+  }
+}
+
+async function getLiveDerivStatus(chatId, env) {
+  const token = env.TG_BOT_TOKEN;
+  const kv = env.DESK_KV;
+  const secrets = await getJson(kv, 'secrets', {});
+  if (!secrets.DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN.');
+
+  const accounts = Object.values(await getJson(kv, 'accounts', {}));
+  const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+  const derivAcct = accounts.find((a) => a.assetClass === 'deriv');
+  const hwm = derivAcct ? Number(derivAcct.highWaterMark) : 10000;
+  const swept = derivAcct ? Number(derivAcct.totalSwept || 0) : 0;
+
+  const statusData = await runDerivOtpSession(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, async (sendAndWait) => {
+    const balRes = await sendAndWait({ balance: 1 });
+    await sendAndWait({ sell_expired: 1 });
+    const portRes = await sendAndWait({ portfolio: 1 });
+    return {
+      equity: Number(balRes.balance?.balance || 0),
+      currency: balRes.balance?.currency || 'USD',
+      contracts: portRes?.portfolio?.contracts || [],
+    };
+  });
+
+  const openLines = statusData.contracts.length
+    ? statusData.contracts.map(
+        (c) => `• #${c.contract_id} ${c.contract_type} ${c.underlying || c.symbol} | Buy: $${Number(c.buy_price || 0).toFixed(2)}`
+      )
+    : ['• No open contracts'];
+
+  await tgApi(token, 'sendMessage', {
+    chat_id: chatId,
+    text: [
+      `DERIV UNIFIED DESK STATUS`,
+      `Equity: $${statusData.equity.toFixed(2)} ${statusData.currency} | HWM: $${hwm.toFixed(2)} | Swept: $${swept.toFixed(2)}`,
+      `Engine Mode: ${String(params.deriv_contract_mode).toUpperCase()} | Auto-Execute: ${params.auto_execute}`,
+      `Open Positions (${statusData.contracts.length}):`,
+      ...openLines,
+    ].join('\n'),
+  });
+}
+
+async function runProfitSweepReport(chatId, env) {
+  const token = env.TG_BOT_TOKEN;
+  const kv = env.DESK_KV;
+  const secrets = await getJson(kv, 'secrets', {});
+  const accounts = Object.values(await getJson(kv, 'accounts', {}));
+  const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+  const sweepRatio = Number(params.sweep_ratio || 0.5);
+
+  if (!secrets.DERIV_TOKEN) {
+    await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'Add DERIV_TOKEN via /setkey DERIV_TOKEN <pat> first.' });
+    return;
+  }
+
+  const eq = await runDerivOtpSession(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, async (sendAndWait) => {
+    const balRes = await sendAndWait({ balance: 1 });
+    return Number(balRes.balance?.balance || 0);
+  });
+
+  const derivAcct = accounts.find((a) => a.assetClass === 'deriv');
+  const hwm = derivAcct ? Number(derivAcct.highWaterMark) : 10000;
+
+  if (eq > hwm) {
+    const gain = eq - hwm;
+    const reserve = Number((gain * sweepRatio).toFixed(2));
+    const newHwm = Number((hwm + (gain - reserve)).toFixed(2));
+    await tgApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: [
+        `50/50 PROFIT SWEEP REPORT:`,
+        `[DERIV_DEMO] Equity $${eq.toFixed(2)} > HWM $${hwm.toFixed(2)}`,
+        `Net Gain: +$${gain.toFixed(2)} | 50% Profit Reserve: $${reserve.toFixed(2)} | New Compounding Base: $${newHwm.toFixed(2)}`,
+        `Lock ledger: /updatehwm DERIV_DEMO ${newHwm} ${reserve}`,
+      ].join('\n'),
+    });
+  } else {
+    await tgApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `50/50 PROFIT SWEEP REPORT:\n[DERIV_DEMO] Equity $${eq.toFixed(2)} <= HWM $${hwm.toFixed(2)} (No sweep needed)`,
+    });
+  }
+}
+
 async function handleMessage(message, env) {
   if (!message || !message.text || String(message.from?.id) !== String(env.ADMIN_ID)) return;
   const chatId = message.chat.id;
@@ -450,18 +819,19 @@ async function handleMessage(message, env) {
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
         text: [
-          'BINANCE + DERIV + PROP FIRM CLOUD DESK',
+          'DERIV 4-PILLAR 24/7 CLOUD DESK (SYNTHETICS • CRYPTO • FOREX • METALS)',
           '',
-          '/setkey <NAME> <VAL> — GEMINI_KEY, DERIV_TOKEN, DERIV_APP_ID, GH_PAT, GH_REPO',
-          '/setparam <PARAM> <VAL> — risk_pct, prop_risk_pct, min_rr, min_confidence, min_adx, auto_execute',
-          '/params — View live settings',
-          '/addaccount <KEY> <binance|deriv|propfirm> <HWM>',
-          '/toggleaccount <KEY> <1|0> — Enable or pause an account',
-          '/accounts — List accounts & High-Water Marks',
-          '/scan — Scan all 7 Deriv markets live on Cloudflare Edge',
+          '/scan — Scan all 32 Deriv feeds (1H + 15M) + 24/7 Focus Mode',
+          '/status — Live Deriv balance, open positions & engine mode',
+          '/setparam deriv_contract_mode <hybrid|multiplier|options>',
+          '/setparam auto_execute <true|false>',
+          '/setparam <PARAM> <VAL> — risk_pct, min_rr, min_confidence, min_adx, deriv_multiplier',
+          '/params — View all live parameters',
           '/sweep — Run 50/50 High-Water Mark profit sweep',
+          '/updatehwm DERIV_DEMO <NEW_HWM> <SWEPT_ADD>',
           '/trades — View recent signals',
-          '/kill — EMERGENCY FLATTEN all open positions',
+          '/kill — EMERGENCY CLOSE all open Deriv contracts',
+          '/audit — Run deep 4-pillar historical regime report via GitHub Actions',
         ].join('\n'),
       });
       return;
@@ -506,7 +876,7 @@ async function handleMessage(message, env) {
       const merged = { ...DEFAULT_PARAMS, ...saved };
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: 'LIVE PARAMETERS:\n' + Object.entries(merged).map(([k, v]) => `${k}: ${v}`).join('\n'),
+        text: 'LIVE DERIV PARAMETERS:\n' + Object.entries(merged).map(([k, v]) => `${k}: ${v}`).join('\n'),
       });
       return;
     }
@@ -514,12 +884,12 @@ async function handleMessage(message, env) {
     if (text.startsWith('/addaccount ')) {
       const [, acctKey, assetClass, hwmStr] = text.split(/\s+/);
       const hwm = Number(hwmStr);
-      if (!acctKey || !assetClass || Number.isNaN(hwm)) return;
+      if (!acctKey || Number.isNaN(hwm)) return;
       const accounts = await getJson(kv, 'accounts', {});
       const key = acctKey.toUpperCase();
       accounts[key] = {
         accountKey: key,
-        assetClass: assetClass.toLowerCase(),
+        assetClass: (assetClass || 'deriv').toLowerCase(),
         highWaterMark: hwm,
         totalSwept: accounts[key]?.totalSwept || 0,
         active: 1,
@@ -527,39 +897,13 @@ async function handleMessage(message, env) {
       await putJson(kv, 'accounts', accounts);
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: `Registered ${key} (${assetClass.toLowerCase()}) | HWM: $${hwm.toFixed(2)}`,
+        text: `Registered ${key} | HWM: $${hwm.toFixed(2)}`,
       });
       return;
     }
 
-    if (text.startsWith('/toggleaccount ')) {
-      const [, acctKey, flagStr] = text.split(/\s+/);
-      if (!acctKey) return;
-      const accounts = await getJson(kv, 'accounts', {});
-      const key = acctKey.toUpperCase();
-      if (!accounts[key]) return;
-      accounts[key].active = Number(flagStr) === 1 ? 1 : 0;
-      await putJson(kv, 'accounts', accounts);
-      await tgApi(token, 'sendMessage', {
-        chat_id: chatId,
-        text: `Account ${key} set to ${accounts[key].active === 1 ? 'ACTIVE' : 'PAUSED'}.`,
-      });
-      return;
-    }
-
-    if (text === '/accounts') {
-      const accounts = Object.values(await getJson(kv, 'accounts', {}));
-      if (!accounts.length) {
-        await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'No accounts registered yet.' });
-        return;
-      }
-      const list = accounts
-        .map(
-          (a) =>
-            `${a.active ? '[ON]' : '[OFF]'} ${a.accountKey} [${a.assetClass}] | HWM: $${a.highWaterMark.toFixed(2)} | Swept: $${a.totalSwept.toFixed(2)}`
-        )
-        .join('\n');
-      await tgApi(token, 'sendMessage', { chat_id: chatId, text: list });
+    if (text === '/accounts' || text === '/status') {
+      await getLiveDerivStatus(chatId, env);
       return;
     }
 
@@ -584,218 +928,63 @@ async function handleMessage(message, env) {
         await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'No signals logged yet.' });
         return;
       }
-      const recent = signals.slice(-6).reverse();
+      const recent = signals.slice(-8).reverse();
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
         text: recent
-          .map((r) => `#${r.id} [${r.status.toUpperCase()}] ${r.symbol} ${r.direction} @ ${r.entryPrice}`)
+          .map((r) => `#${r.id} [${r.status.toUpperCase()}] ${r.symbol} (${r.timeframe || '1H'} ${r.contractMode || 'mult'}) ${r.direction} @ ${r.entryPrice}`)
           .join('\n'),
       });
       return;
     }
 
     if (text === '/scan') {
-      const statusMsg = await tgApi(token, 'sendMessage', {
-        chat_id: chatId,
-        text: 'Scanning all 7 Deriv markets via api-core.deriv.com...',
-      });
-      const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
-      const rsiLong = Number(params.rsi_long_max || 42);
-      const rsiShort = Number(params.rsi_short_min || 58);
-      const minAdx = Number(params.min_adx || 20);
+      await runDerivEdgeScan(chatId, env, false);
+      return;
+    }
 
-      const candleRequests = DERIV_SYMBOLS.map((sym) => ({
-        ticks_history: sym,
-        adjust_start_time: 1,
-        count: 220,
-        end: 'latest',
-        granularity: 3600,
-        style: 'candles',
-      }));
-
-      const responses = await derivEdgeBatch(candleRequests);
-      const summaries = [];
-      let triggered = 0;
-
-      for (let i = 0; i < DERIV_SYMBOLS.length; i++) {
-        const sym = DERIV_SYMBOLS[i];
-        const candles = responses[i]?.candles || [];
-        if (candles.length < 200) continue;
-
-        const ind = computeIndicators(candles, params);
-        const trendTag = ind.ema_fast >= ind.ema_slow ? 'UP' : 'DN';
-        summaries.push(`${sym}: ${trendTag} | RSI ${ind.rsi14} | ADX ${ind.adx14}`);
-
-        const bullish =
-          ind.last_close > ind.ema_slow &&
-          ind.ema_fast >= ind.ema_slow &&
-          ind.adx14 >= minAdx &&
-          ind.rsi14 <= rsiLong;
-
-        const bearish =
-          ind.last_close < ind.ema_slow &&
-          ind.ema_fast <= ind.ema_slow &&
-          ind.adx14 >= minAdx &&
-          ind.rsi14 >= rsiShort;
-
-        if (bullish || bearish) {
-          triggered++;
-          const snap = { asset_class: 'deriv', symbol: sym, timeframe: '1H', ...ind };
-          await tgApi(token, 'sendMessage', {
-            chat_id: chatId,
-            text: `SETUP DETECTED (DERIV - ${sym}):\n/eval ${JSON.stringify(snap)}`,
-          });
-        }
+    if (text === '/audit') {
+      const secrets = await getJson(kv, 'secrets', {});
+      if (!secrets.GH_PAT || !secrets.GH_REPO) {
+        throw new Error('Missing GH_PAT or GH_REPO.');
       }
+      const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+      await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, 'audit_regime', { chatId, params });
+      await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'Dispatched 4-pillar Deriv regime audit to GitHub Actions.' });
+      return;
+    }
 
-      await tgApi(token, 'editMessageText', {
-        chat_id: chatId,
-        message_id: statusMsg.result?.message_id,
-        text: [
-          `1H EDGE SCAN COMPLETE (${summaries.length}/7 Deriv markets checked):`,
-          ...summaries,
-          '',
-          triggered > 0
-            ? `${triggered} high-probability setup(s) detected above!`
-            : `No RSI <= ${rsiLong} / >= ${rsiShort} + ADX >= ${minAdx} pullback setups right now.`,
-        ].join('\n'),
-      });
+    if (text === '/sweep') {
+      await runProfitSweepReport(chatId, env);
       return;
     }
 
     if (text === '/kill') {
       const secrets = await getJson(kv, 'secrets', {});
-      const reports = [];
-      if (secrets.DERIV_TOKEN) {
-        const [portRes] = await derivEdgeBatch(
-          [{ sell_expired: 1 }, { portfolio: 1 }],
-          secrets.DERIV_TOKEN,
-          secrets.DERIV_APP_ID
-        );
-        const contracts = portRes?.portfolio?.contracts || [];
-        if (contracts.length) {
-          const sellReqs = contracts.map((c) => ({ sell: Number(c.contract_id), price: 0 }));
-          await derivEdgeBatch(sellReqs, secrets.DERIV_TOKEN, secrets.DERIV_APP_ID);
-          reports.push(`Closed ${contracts.length} open Deriv contract(s).`);
-        } else {
-          reports.push('Deriv Demo: No open positions.');
+      if (!secrets.DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN.');
+      const closedCount = await runDerivOtpSession(
+        secrets.DERIV_TOKEN,
+        secrets.DERIV_APP_ID,
+        async (sendAndWait) => {
+          await sendAndWait({ sell_expired: 1 });
+          const portRes = await sendAndWait({ portfolio: 1 });
+          const contracts = portRes?.portfolio?.contracts || [];
+          for (const c of contracts) {
+            await sendAndWait({ sell: Number(c.contract_id), price: 0 });
+          }
+          return contracts.length;
         }
-      }
-      if (secrets.GH_PAT && secrets.GH_REPO) {
-        await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, 'kill_all', { chatId }).catch(() => {});
-      }
+      );
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: 'KILL-SWITCH REPORT:\n' + (reports.join('\n') || 'All accounts flat.'),
-      });
-      return;
-    }
-
-    if (text === '/sweep') {
-      const secrets = await getJson(kv, 'secrets', {});
-      const accounts = Object.values(await getJson(kv, 'accounts', {}));
-      const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
-      const sweepRatio = Number(params.sweep_ratio || 0.5);
-      const reports = [];
-
-      if (secrets.DERIV_TOKEN) {
-        const [balRes] = await derivEdgeBatch([{ balance: 1 }], secrets.DERIV_TOKEN, secrets.DERIV_APP_ID);
-        const eq = Number(balRes.balance?.balance || 0);
-        const derivAcct = accounts.find((a) => a.assetClass === 'deriv');
-        const hwm = derivAcct ? Number(derivAcct.highWaterMark) : 10000;
-        if (eq > hwm) {
-          const gain = eq - hwm;
-          const reserve = Number((gain * sweepRatio).toFixed(2));
-          const newHwm = Number((hwm + (gain - reserve)).toFixed(2));
-          reports.push(
-            `[DERIV_DEMO] Equity $${eq.toFixed(2)} > HWM $${hwm.toFixed(2)} | Gain: +$${gain.toFixed(2)} | 50% Reserve: $${reserve.toFixed(2)}\nLock: /updatehwm DERIV_DEMO ${newHwm} ${reserve}`
-          );
-        } else {
-          reports.push(`[DERIV_DEMO] Equity $${eq.toFixed(2)} <= HWM $${hwm.toFixed(2)} (No sweep needed)`);
-        }
-      }
-      await tgApi(token, 'sendMessage', {
-        chat_id: chatId,
-        text: '50/50 PROFIT SWEEP REPORT:\n' + (reports.join('\n') || 'Add DERIV_TOKEN via /setkey DERIV_TOKEN <token> first.'),
+        text: closedCount > 0 ? `KILL-SWITCH: Closed ${closedCount} open Deriv contract(s).` : 'KILL-SWITCH: Deriv Demo is already flat.',
       });
       return;
     }
 
     if (text.startsWith('/eval ')) {
-      const sent = await tgApi(token, 'sendMessage', { chat_id: chatId, text: 'Auditing setup with Gemini AI...' });
-      const statusMsgId = sent.result?.message_id;
-      try {
-        const snapshot = JSON.parse(text.slice(6));
-        const secrets = await getJson(kv, 'secrets', {});
-        if (!secrets.GEMINI_KEY) throw new Error('Missing GEMINI_KEY. Set with /setkey GEMINI_KEY <key>');
-        const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
-        const activeAccts = Object.values(await getJson(kv, 'accounts', {})).filter((a) => a.active === 1);
-
-        const decision = await evaluateSetup(snapshot, params, secrets.GEMINI_KEY);
-        if (!decision.approved) {
-          await tgApi(token, 'editMessageText', {
-            chat_id: chatId,
-            message_id: statusMsgId,
-            text: `FILTERED:\n${decision.reason}`,
-          });
-          return;
-        }
-
-        const signals = await getJson(kv, 'signals', []);
-        const saved = {
-          id: signals.length + 1,
-          assetClass: snapshot.asset_class,
-          symbol: snapshot.symbol,
-          direction: decision.direction,
-          entryPrice: decision.entry,
-          stopLoss: decision.stopLoss,
-          takeProfit: decision.takeProfit,
-          riskPct: decision.riskPct,
-          reasoning: decision.reasoning,
-          status: params.auto_execute === 'true' ? 'executing' : 'pending',
-          createdAt: Math.floor(Date.now() / 1000),
-        };
-        signals.push(saved);
-        await putJson(kv, 'signals', signals);
-
-        if (params.auto_execute === 'true' && saved.assetClass === 'deriv' && secrets.DERIV_TOKEN) {
-          const execReport = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, saved, params);
-          saved.status = 'executed';
-          await putJson(kv, 'signals', signals);
-          await tgApi(token, 'editMessageText', {
-            chat_id: chatId,
-            message_id: statusMsgId,
-            text: `AUTO-EXECUTED #${saved.id}:\n${execReport}\n\n${saved.reasoning}`,
-          });
-          return;
-        }
-
-        await tgApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: statusMsgId,
-          text: [
-            `SIGNAL #${saved.id} APPROVED (${saved.assetClass.toUpperCase()})`,
-            `${saved.symbol} ${saved.direction} | Risk: ${saved.riskPct}%`,
-            `Entry: ${saved.entryPrice} | SL: ${saved.stopLoss} | TP: ${saved.takeProfit}`,
-            ``,
-            saved.reasoning,
-          ].join('\n'),
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: 'Execute Across Accounts', callback_data: `exec:${saved.id}` },
-                { text: 'Reject', callback_data: `rej:${saved.id}` },
-              ],
-            ],
-          },
-        });
-      } catch (err) {
-        await tgApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: statusMsgId,
-          text: `Eval error: ${err.message}`,
-        });
-      }
+      const snapshot = JSON.parse(text.slice(6));
+      await processSignalSnapshot(snapshot, chatId, env, false);
     }
   } catch (topErr) {
     await tgApi(token, 'sendMessage', {
@@ -843,34 +1032,18 @@ async function handleCallback(cq, env) {
     await tgApi(token, 'editMessageText', {
       chat_id: chatId,
       message_id: messageId,
-      text: `EXECUTING #${signalId} (${sig.symbol} ${sig.direction})...`,
+      text: `EXECUTING #${signalId} (${sig.symbol} ${sig.direction} via ${sig.contractMode.toUpperCase()})...`,
     });
 
     try {
       const secrets = await getJson(kv, 'secrets', {});
       const params = { ...DEFAULT_PARAMS, ...(await getJson(kv, 'params', {})) };
+      if (!secrets.DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN.');
 
-      if (sig.assetClass === 'deriv') {
-        if (!secrets.DERIV_TOKEN) {
-          throw new Error('Missing DERIV_TOKEN. Save it once via /setkey DERIV_TOKEN <your_deriv_token>');
-        }
-        const report = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, sig, params);
-        sig.status = 'executed';
-        await putJson(kv, 'signals', signals);
-        await tgApi(token, 'sendMessage', {
-          chat_id: chatId,
-          text: `EXECUTION REPORT:\n${report}`,
-        });
-        return;
-      }
-
-      const activeAccts = Object.values(await getJson(kv, 'accounts', {})).filter((a) => a.active === 1);
-      await dispatchGitHub(secrets.GH_PAT, secrets.GH_REPO, 'execute_multi', {
-        chatId,
-        signal: sig,
-        params,
-        accounts: activeAccts,
-      });
+      const report = await executeDerivEdge(secrets.DERIV_TOKEN, secrets.DERIV_APP_ID, sig, params);
+      sig.status = 'executed';
+      await putJson(kv, 'signals', signals);
+      await tgApi(token, 'sendMessage', { chat_id: chatId, text: `EXECUTION REPORT:\n${report}` });
     } catch (err) {
       sig.status = 'failed';
       await putJson(kv, 'signals', signals);
@@ -882,7 +1055,7 @@ async function handleCallback(cq, env) {
 export default {
   async fetch(request, env, ctx) {
     if (request.method !== 'POST') {
-      return new Response('Alpha Trading Desk Worker Active', { status: 200 });
+      return new Response('Deriv 4-Pillar 24/7 Trading Desk Active', { status: 200 });
     }
     try {
       const update = await request.json();
@@ -895,5 +1068,25 @@ export default {
       console.error(e);
     }
     return new Response('OK', { status: 200 });
+  },
+
+  async scheduled(event, env, ctx) {
+    const chatId = env.ADMIN_ID;
+    ctx.waitUntil(
+      (async () => {
+        try {
+          if (event.cron === '55 23 * * *') {
+            await runProfitSweepReport(chatId, env);
+            return;
+          }
+          await runDerivEdgeScan(chatId, env, true);
+        } catch (err) {
+          await tgApi(env.TG_BOT_TOKEN, 'sendMessage', {
+            chat_id: chatId,
+            text: `CRON ALERT: ${err.message}`,
+          });
+        }
+      })()
+    );
   },
 };
