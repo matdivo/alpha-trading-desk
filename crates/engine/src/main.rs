@@ -1,11 +1,14 @@
 mod fx_monitor;
+mod dashboard;
 mod telegram;
 
 use alpha_core::{CrashBoomConfig, CrashBoomDetector, Signal, SignalAction};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use dashboard::{spawn_dashboard_server, DashboardState, TradeRecord};
 use std::env;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use fx_monitor::FxMomentumMonitor;
 use telegram::TelegramNotifier;
@@ -72,6 +75,12 @@ async fn main() {
     let mut paper_positions: HashMap<String, PaperPosition> = HashMap::new();
     let mut paper_stats = PaperStats::default();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let dash_state = Arc::new(Mutex::new(DashboardState::new(
+        if paper_mode { "PAPER" } else { "LIVE" },
+        multiplier,
+        initial_balance,
+    )));
+    spawn_dashboard_server(Arc::clone(&dash_state), 8080);
     let mut fx_monitors: HashMap<String, FxMomentumMonitor> = HashMap::new();
     for sym in ["frxXAUUSD", "frxXAGUSD", "frxEURUSD", "frxGBPUSD", "frxUSDJPY"] {
         fx_monitors.insert(sym.to_string(), FxMomentumMonitor::new(sym, 60));
@@ -155,6 +164,7 @@ async fn main() {
                                             &mut paper_positions,
                                             &mut paper_stats,
                                             &mut last_prices,
+                                            &dash_state,
                                             paper_mode,
                                             multiplier,
                                             &tg,
@@ -201,6 +211,7 @@ fn handle_message(
     paper_positions: &mut HashMap<String, PaperPosition>,
     paper_stats: &mut PaperStats,
     last_prices: &mut HashMap<String, f64>,
+    dash_state: &Arc<Mutex<DashboardState>>,
     paper_mode: bool,
     multiplier: u32,
     tg: &Option<TelegramNotifier>,
@@ -224,6 +235,11 @@ fn handle_message(
                     sym, cid, bal
                 );
                 println!("[BUY CONFIRMED] {} | contract_id={} | balance=${:.2}", sym, cid, bal);
+                if let Ok(mut d) = dash_state.lock() {
+                    d.balance = bal;
+                    d.open_positions.insert(sym.clone(), cid.to_string());
+                    d.push_scan(&sym, &format!("LIVE BUY executed (cid={})", cid));
+                }
                 if let Some(n) = tg { n.send_async(msg); }
             }
             None
@@ -238,6 +254,10 @@ fn handle_message(
                     sold_for, bal
                 );
                 println!("[SELL CONFIRMED] sold_for=${:.2} | balance=${:.2}", sold_for, bal);
+                if let Ok(mut d) = dash_state.lock() {
+                    d.balance = bal;
+                    d.push_scan("ACCOUNT", &format!("LIVE SELL executed (sold_for=${:.2})", sold_for));
+                }
                 if let Some(n) = tg { n.send_async(msg); }
             }
             None
@@ -250,6 +270,7 @@ fn handle_message(
                 return None;
             };
             last_prices.insert(sym.to_string(), quote);
+            if let Ok(mut d) = dash_state.lock() { d.prices.insert(sym.to_string(), quote); }
             if let Some(fx) = fx_monitors.get_mut(sym) {
                 if let Some((dir, z, price)) = fx.on_tick(quote) {
                     let msg = format!(
