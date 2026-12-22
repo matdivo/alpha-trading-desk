@@ -35,7 +35,9 @@ pub struct CrashBoomConfig {
     pub min_ticks_for_drift: u64,
     pub max_ticks_before_exit: u64,
     pub risk_pct: f64,
+    pub max_stake_usd: f64,
     pub max_daily_dd_pct: f64,
+    pub base_cooldown_ticks: u64,
 }
 
 impl CrashBoomConfig {
@@ -45,10 +47,12 @@ impl CrashBoomConfig {
             direction: IndexDirection::Boom,
             window_size: 120,
             spike_z_threshold: 3.5,
-            min_ticks_for_drift: 15,
-            max_ticks_before_exit: 180,
-            risk_pct: 0.01,
-            max_daily_dd_pct: 4.0,
+            min_ticks_for_drift: 35,     // avoid back-to-back cluster spikes
+            max_ticks_before_exit: 120,  // cut spike probability window
+            risk_pct: 0.01,              // strict 1% equity risk per trade
+            max_stake_usd: 25.0,         // hard dollar ceiling (kills $1,300 blowups)
+            max_daily_dd_pct: 3.0,       // tighter 3% daily kill-switch
+            base_cooldown_ticks: 90,     // anti-spam cooldown after EVERY trade
         }
     }
 
@@ -58,10 +62,12 @@ impl CrashBoomConfig {
             direction: IndexDirection::Crash,
             window_size: 120,
             spike_z_threshold: 3.5,
-            min_ticks_for_drift: 15,
-            max_ticks_before_exit: 180,
+            min_ticks_for_drift: 35,
+            max_ticks_before_exit: 120,
             risk_pct: 0.01,
-            max_daily_dd_pct: 4.0,
+            max_stake_usd: 25.0,
+            max_daily_dd_pct: 3.0,
+            base_cooldown_ticks: 90,
         }
     }
 }
@@ -107,7 +113,7 @@ impl CrashBoomDetector {
         }
         self.prices.push_back(price);
 
-        if self.deltas.len() < 30 {
+        if self.deltas.len() < 40 {
             return self.hold(0.0, "Warming up rolling window");
         }
 
@@ -119,6 +125,7 @@ impl CrashBoomDetector {
         if dd_pct >= self.cfg.max_daily_dd_pct {
             if self.in_position {
                 self.in_position = false;
+                self.cooldown_ticks = self.cfg.base_cooldown_ticks * 5;
                 return self.make_signal(
                     SignalAction::EmergencyExit,
                     1.0,
@@ -164,7 +171,7 @@ impl CrashBoomDetector {
 
         if self.cooldown_ticks > 0 {
             self.cooldown_ticks -= 1;
-            return self.hold(z_score, "Post-loss cooldown active");
+            return self.hold(z_score, "Cooldown active");
         }
 
         if self.in_position {
@@ -172,12 +179,13 @@ impl CrashBoomDetector {
             if self.position_ticks >= self.cfg.max_ticks_before_exit {
                 self.in_position = false;
                 self.position_ticks = 0;
+                self.record_outcome(price);
                 return self.make_signal(
                     SignalAction::EmergencyExit,
                     0.85,
                     0.0,
                     z_score,
-                    "Max safe drift duration reached",
+                    "Max safe drift duration reached; banking profit",
                 );
             }
             return self.hold(z_score, "Holding drift position");
@@ -185,8 +193,11 @@ impl CrashBoomDetector {
 
         if self.ticks_since_spike >= self.cfg.min_ticks_for_drift
             && self.ticks_since_spike <= (self.cfg.max_ticks_before_exit / 2)
+            && z_score.abs() < 1.2
         {
-            let stake = (equity * self.cfg.risk_pct).clamp(1.0, equity * 0.05);
+            let stake = (equity * self.cfg.risk_pct)
+                .min(self.cfg.max_stake_usd)
+                .max(1.0);
             let noise_penalty = (z_score.abs() / self.cfg.spike_z_threshold).min(1.0) * 0.35;
             let confidence = (0.90 - noise_penalty).clamp(0.45, 0.90);
             self.in_position = true;
@@ -198,7 +209,10 @@ impl CrashBoomDetector {
                 confidence,
                 stake,
                 z_score,
-                &format!("Clean post-spike drift window (tick #{})", self.ticks_since_spike),
+                &format!(
+                    "Low-noise post-spike drift (tick #{}, z={:.2})",
+                    self.ticks_since_spike, z_score
+                ),
             );
         }
 
@@ -212,9 +226,10 @@ impl CrashBoomDetector {
         };
         if won {
             self.consecutive_losses = 0;
+            self.cooldown_ticks = self.cfg.base_cooldown_ticks;
         } else {
             self.consecutive_losses += 1;
-            self.cooldown_ticks = 30 * (self.consecutive_losses as u64).min(5);
+            self.cooldown_ticks = self.cfg.base_cooldown_ticks * (self.consecutive_losses as u64).min(4);
         }
     }
 
