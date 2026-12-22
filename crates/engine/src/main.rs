@@ -15,6 +15,32 @@ use tokio_tungstenite::{
 
 const DEFAULT_WS_URL: &str = "wss://api.derivws.com/trading/v1/options/ws/public";
 
+#[derive(Debug, Clone)]
+struct PaperPosition {
+    contract_type: &'static str,
+    entry_price: f64,
+    stake: f64,
+    multiplier: u32,
+}
+
+#[derive(Debug, Default)]
+struct PaperStats {
+    wins: u32,
+    losses: u32,
+    total_pnl: f64,
+}
+
+impl PaperStats {
+    fn win_rate(&self) -> f64 {
+        let total = self.wins + self.losses;
+        if total == 0 {
+            0.0
+        } else {
+            (self.wins as f64 / total as f64) * 100.0
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let ws_url = env::var("DERIV_WS_URL").unwrap_or_else(|_| DEFAULT_WS_URL.to_string());
@@ -28,12 +54,12 @@ async fn main() {
     let multiplier: u32 = env::var("MULTIPLIER")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
+        .unwrap_or(50);
 
     let tg = TelegramNotifier::from_env();
     println!(
-        "[ENGINE] Mode: {} | Multiplier: {}x | Start Balance: ${:.2}",
-        if paper_mode { "PAPER (DRY-RUN)" } else { "LIVE" },
+        "[ENGINE] Mode: {} | Strategy: SPIKE_CATCH | Multiplier: {}x | Start Balance: ${:.2}",
+        if paper_mode { "PAPER (P&L TRACKER)" } else { "LIVE" },
         multiplier,
         initial_balance
     );
@@ -41,6 +67,9 @@ async fn main() {
     let mut daily_start_balance: Option<f64> = Some(initial_balance);
     let mut current_balance: f64 = initial_balance;
     let mut open_contracts: HashMap<String, i64> = HashMap::new();
+    let mut paper_positions: HashMap<String, PaperPosition> = HashMap::new();
+    let mut paper_stats = PaperStats::default();
+    let mut last_prices: HashMap<String, f64> = HashMap::new();
 
     let mut detectors: HashMap<String, CrashBoomDetector> = HashMap::new();
     detectors.insert(
@@ -82,8 +111,10 @@ async fn main() {
 
                 if let Some(ref notifier) = tg {
                     notifier.send_async(format!(
-                        "<b>[ALPHA DESK v3]</b> Connected ({})\nSymbols: <code>BOOM1000, CRASH1000</code>",
-                        if paper_mode { "PAPER MODE" } else { "LIVE TRADING" }
+                        "<b>[ALPHA DESK v3]</b> Connected ({})\nStrategy: <code>SPIKE_CATCH</code> | Multiplier: <code>{}x</code>\nBalance: <b>${:.2}</b> | Symbols: <code>BOOM1000, CRASH1000</code>",
+                        if paper_mode { "PAPER + P&L TRACKER" } else { "LIVE TRADING" },
+                        multiplier,
+                        current_balance
                     ));
                 }
 
@@ -114,6 +145,9 @@ async fn main() {
                                             &mut daily_start_balance,
                                             &mut detectors,
                                             &mut open_contracts,
+                                            &mut paper_positions,
+                                            &mut paper_stats,
+                                            &mut last_prices,
                                             paper_mode,
                                             multiplier,
                                             &tg,
@@ -156,6 +190,9 @@ fn handle_message(
     daily_start_balance: &mut Option<f64>,
     detectors: &mut HashMap<String, CrashBoomDetector>,
     open_contracts: &mut HashMap<String, i64>,
+    paper_positions: &mut HashMap<String, PaperPosition>,
+    paper_stats: &mut PaperStats,
+    last_prices: &mut HashMap<String, f64>,
     paper_mode: bool,
     multiplier: u32,
     tg: &Option<TelegramNotifier>,
@@ -204,6 +241,7 @@ fn handle_message(
             ) else {
                 return None;
             };
+            last_prices.insert(sym.to_string(), quote);
             let detector = detectors.get_mut(sym)?;
             let sig = detector.on_tick(
                 quote,
@@ -213,7 +251,17 @@ fn handle_message(
             if sig.action == SignalAction::Hold {
                 return None;
             }
-            process_signal(&sig, open_contracts, paper_mode, multiplier, tg)
+            process_signal(
+                &sig,
+                quote,
+                current_balance,
+                open_contracts,
+                paper_positions,
+                paper_stats,
+                paper_mode,
+                multiplier,
+                tg,
+            )
         }
         "ping" => None,
         "error" => {
@@ -227,42 +275,71 @@ fn handle_message(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_signal(
     sig: &Signal,
+    quote: f64,
+    current_balance: &mut f64,
     open_contracts: &mut HashMap<String, i64>,
+    paper_positions: &mut HashMap<String, PaperPosition>,
+    paper_stats: &mut PaperStats,
     paper_mode: bool,
     multiplier: u32,
     tg: &Option<TelegramNotifier>,
 ) -> Option<Value> {
     match sig.action {
-        SignalAction::EnterDriftRide => {
+        SignalAction::EnterSpikeCatch | SignalAction::EnterDriftRide => {
             if open_contracts.contains_key(&sig.symbol) {
-                return None; // already in a position for this symbol
+                return None;
             }
-            let contract_type = if sig.symbol.starts_with("BOOM") {
-                "MULTDOWN"
-            } else {
-                "MULTUP"
+
+            let contract_type = match sig.action {
+                // Catching the spike: BOOM spikes UP (MULTUP), CRASH spikes DOWN (MULTDOWN)
+                SignalAction::EnterSpikeCatch => {
+                    if sig.symbol.starts_with("BOOM") { "MULTUP" } else { "MULTDOWN" }
+                }
+                // Riding the drift: BOOM drifts DOWN (MULTDOWN), CRASH drifts UP (MULTUP)
+                _ => {
+                    if sig.symbol.starts_with("BOOM") { "MULTDOWN" } else { "MULTUP" }
+                }
             };
+
             let stake = (sig.stake_usd * 100.0).round() / 100.0;
 
             let text = format!(
-                "<b>[{} {}] {}</b>\nType: <code>{}</code> ({}x) | Stake: <b>${:.2}</b>\nZ: <code>{:.2}</code> | Conf: <code>{:.0}%</code>\n{}",
+                "<b>[{} {}] {}</b>\nType: <code>{}</code> ({}x) | Entry: <code>{:.4}</code>\nStake: <b>${:.2}</b> | Z: <code>{:.2}</code> | Conf: <code>{:.0}%</code>\n{}",
                 if paper_mode { "PAPER BUY" } else { "LIVE BUY" },
                 sig.symbol,
                 sig.action_label(),
                 contract_type,
                 multiplier,
+                quote,
                 stake,
                 sig.z_score,
                 sig.confidence * 100.0,
                 sig.reason
             );
-            println!("[ORDER] {} | {} | {} | stake=${:.2}", if paper_mode { "PAPER" } else { "LIVE" }, sig.symbol, contract_type, stake);
+            println!(
+                "[ORDER] {} | {} | {} | entry={:.4} | stake=${:.2}",
+                if paper_mode { "PAPER" } else { "LIVE" },
+                sig.symbol,
+                contract_type,
+                quote,
+                stake
+            );
             if let Some(n) = tg { n.send_async(text); }
 
             if paper_mode {
-                open_contracts.insert(sig.symbol.clone(), -1); // synthetic open marker
+                open_contracts.insert(sig.symbol.clone(), -1);
+                paper_positions.insert(
+                    sig.symbol.clone(),
+                    PaperPosition {
+                        contract_type,
+                        entry_price: quote,
+                        stake,
+                        multiplier,
+                    },
+                );
                 return None;
             }
 
@@ -281,18 +358,57 @@ fn process_signal(
         }
         SignalAction::EmergencyExit => {
             let cid = open_contracts.remove(&sig.symbol);
+
+            if paper_mode {
+                if let Some(pos) = paper_positions.remove(&sig.symbol) {
+                    let price_move_pct = match pos.contract_type {
+                        "MULTUP" => (quote - pos.entry_price) / pos.entry_price,
+                        "MULTDOWN" => (pos.entry_price - quote) / pos.entry_price,
+                        _ => 0.0,
+                    };
+                    let raw_pnl = pos.stake * price_move_pct * (pos.multiplier as f64);
+                    let pnl = raw_pnl.max(-pos.stake);
+
+                    *current_balance += pnl;
+                    paper_stats.total_pnl += pnl;
+                    if pnl >= 0.0 {
+                        paper_stats.wins += 1;
+                    } else {
+                        paper_stats.losses += 1;
+                    }
+
+                    let badge = if pnl >= 0.0 { "WIN" } else { "LOSS" };
+                    let text = format!(
+                        "<b>[PAPER EXIT - {}] {}</b>\nEntry: <code>{:.4}</code> → Exit: <code>{:.4}</code>\nP&L: <b>{:+.2} USD</b>\nBalance: <b>${:.2}</b> | Net: <b>{:+.2}</b>\nW/L: <code>{}/{}</code> (<b>{:.1}%</b>)\nReason: {}",
+                        badge,
+                        sig.symbol,
+                        pos.entry_price,
+                        quote,
+                        pnl,
+                        *current_balance,
+                        paper_stats.total_pnl,
+                        paper_stats.wins,
+                        paper_stats.losses,
+                        paper_stats.win_rate(),
+                        sig.reason
+                    );
+                    println!(
+                        "[PAPER EXIT {}] {} | entry={:.4} -> exit={:.4} | pnl={:+.2} | bal=${:.2} | W/L={}/{} ({:.1}%)",
+                        badge, sig.symbol, pos.entry_price, quote, pnl, *current_balance,
+                        paper_stats.wins, paper_stats.losses, paper_stats.win_rate()
+                    );
+                    if let Some(n) = tg { n.send_async(text); }
+                }
+                return None;
+            }
+
             let text = format!(
-                "<b>[{} EXIT] {}</b>\nReason: {}",
-                if paper_mode { "PAPER" } else { "LIVE" },
-                sig.symbol,
-                sig.reason
+                "<b>[LIVE EXIT] {}</b>\nReason: {}",
+                sig.symbol, sig.reason
             );
             println!("[EXIT] {} | contract_id={:?} | {}", sig.symbol, cid, sig.reason);
             if let Some(n) = tg { n.send_async(text); }
 
-            if paper_mode {
-                return None;
-            }
             if let Some(id) = cid {
                 if id > 0 {
                     return Some(json!({

@@ -32,12 +32,12 @@ pub struct CrashBoomConfig {
     pub direction: IndexDirection,
     pub window_size: usize,
     pub spike_z_threshold: f64,
-    pub min_ticks_for_drift: u64,
-    pub max_ticks_before_exit: u64,
-    pub risk_pct: f64,
-    pub max_stake_usd: f64,
-    pub max_daily_dd_pct: f64,
-    pub base_cooldown_ticks: u64,
+    pub min_ticks_overdue: u64,     // wait until spike is overdue before catching
+    pub max_hold_ticks: u64,        // time-stop to cut bleed if no spike arrives
+    pub risk_pct: f64,              // compounds with live balance (e.g. 0.01 = 1%)
+    pub max_stake_usd: f64,         // hard dollar ceiling
+    pub max_daily_dd_pct: f64,      // daily circuit breaker
+    pub base_cooldown_ticks: u64,   // pause after every closed trade
 }
 
 impl CrashBoomConfig {
@@ -47,12 +47,12 @@ impl CrashBoomConfig {
             direction: IndexDirection::Boom,
             window_size: 120,
             spike_z_threshold: 3.5,
-            min_ticks_for_drift: 35,     // avoid back-to-back cluster spikes
-            max_ticks_before_exit: 120,  // cut spike probability window
-            risk_pct: 0.01,              // strict 1% equity risk per trade
-            max_stake_usd: 25.0,         // hard dollar ceiling (kills $1,300 blowups)
-            max_daily_dd_pct: 3.0,       // tighter 3% daily kill-switch
-            base_cooldown_ticks: 90,     // anti-spam cooldown after EVERY trade
+            min_ticks_overdue: 180,
+            max_hold_ticks: 60,
+            risk_pct: 0.01,
+            max_stake_usd: 25.0,
+            max_daily_dd_pct: 3.0,
+            base_cooldown_ticks: 45,
         }
     }
 
@@ -62,12 +62,12 @@ impl CrashBoomConfig {
             direction: IndexDirection::Crash,
             window_size: 120,
             spike_z_threshold: 3.5,
-            min_ticks_for_drift: 35,
-            max_ticks_before_exit: 120,
+            min_ticks_overdue: 180,
+            max_hold_ticks: 60,
             risk_pct: 0.01,
             max_stake_usd: 25.0,
             max_daily_dd_pct: 3.0,
-            base_cooldown_ticks: 90,
+            base_cooldown_ticks: 45,
         }
     }
 }
@@ -152,19 +152,21 @@ impl CrashBoomDetector {
 
         if is_spike {
             self.ticks_since_spike = 0;
+            // SPIKE HIT: If we are in a SpikeCatch position, BANK THE PROFIT immediately!
             if self.in_position {
                 self.in_position = false;
                 self.position_ticks = 0;
-                self.record_outcome(price);
+                self.consecutive_losses = 0;
+                self.cooldown_ticks = self.cfg.base_cooldown_ticks;
                 return self.make_signal(
                     SignalAction::EmergencyExit,
-                    0.95,
+                    0.99,
                     0.0,
                     z_score,
-                    "Signature spike detected during drift ride",
+                    "SPIKE CAUGHT! Taking profit immediately.",
                 );
             }
-            return self.hold(z_score, "Spike detected; resetting tick counter");
+            return self.hold(z_score, "Spike passed; resetting overdue counter");
         } else {
             self.ticks_since_spike += 1;
         }
@@ -176,61 +178,42 @@ impl CrashBoomDetector {
 
         if self.in_position {
             self.position_ticks += 1;
-            if self.position_ticks >= self.cfg.max_ticks_before_exit {
+            if self.position_ticks >= self.cfg.max_hold_ticks {
                 self.in_position = false;
                 self.position_ticks = 0;
-                self.record_outcome(price);
+                self.consecutive_losses += 1;
+                self.cooldown_ticks = self.cfg.base_cooldown_ticks * (self.consecutive_losses as u64).min(3);
                 return self.make_signal(
                     SignalAction::EmergencyExit,
-                    0.85,
+                    0.80,
                     0.0,
                     z_score,
-                    "Max safe drift duration reached; banking profit",
+                    "Time-stop reached with no spike; cutting bleed small.",
                 );
             }
-            return self.hold(z_score, "Holding drift position");
+            return self.hold(z_score, "Waiting for spike inside window");
         }
 
-        if self.ticks_since_spike >= self.cfg.min_ticks_for_drift
-            && self.ticks_since_spike <= (self.cfg.max_ticks_before_exit / 2)
-            && z_score.abs() < 1.2
-        {
+        // Enter ONLY when a spike is overdue
+        if self.ticks_since_spike >= self.cfg.min_ticks_overdue {
             let stake = (equity * self.cfg.risk_pct)
                 .min(self.cfg.max_stake_usd)
                 .max(1.0);
-            let noise_penalty = (z_score.abs() / self.cfg.spike_z_threshold).min(1.0) * 0.35;
-            let confidence = (0.90 - noise_penalty).clamp(0.45, 0.90);
+            let conf = ((self.ticks_since_spike as f64 / 500.0).min(0.45) + 0.45).clamp(0.45, 0.90);
             self.in_position = true;
             self.position_entry_price = price;
             self.position_ticks = 0;
 
             return self.make_signal(
-                SignalAction::EnterDriftRide,
-                confidence,
+                SignalAction::EnterSpikeCatch,
+                conf,
                 stake,
                 z_score,
-                &format!(
-                    "Low-noise post-spike drift (tick #{}, z={:.2})",
-                    self.ticks_since_spike, z_score
-                ),
+                &format!("Overdue spike setup ({} ticks since last spike)", self.ticks_since_spike),
             );
         }
 
-        self.hold(z_score, "Waiting for optimal window")
-    }
-
-    fn record_outcome(&mut self, exit_price: f64) {
-        let won = match self.cfg.direction {
-            IndexDirection::Boom => exit_price < self.position_entry_price,
-            IndexDirection::Crash => exit_price > self.position_entry_price,
-        };
-        if won {
-            self.consecutive_losses = 0;
-            self.cooldown_ticks = self.cfg.base_cooldown_ticks;
-        } else {
-            self.consecutive_losses += 1;
-            self.cooldown_ticks = self.cfg.base_cooldown_ticks * (self.consecutive_losses as u64).min(4);
-        }
+        self.hold(z_score, "Waiting for overdue spike window")
     }
 
     fn delta_stats(&self) -> (f64, f64) {
