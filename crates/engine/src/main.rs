@@ -1,3 +1,4 @@
+mod fx_monitor;
 mod telegram;
 
 use alpha_core::{CrashBoomConfig, CrashBoomDetector, Signal, SignalAction};
@@ -6,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::time::Duration;
+use fx_monitor::FxMomentumMonitor;
 use telegram::TelegramNotifier;
 use tokio::time::{interval, sleep};
 use tokio_tungstenite::{
@@ -70,6 +72,10 @@ async fn main() {
     let mut paper_positions: HashMap<String, PaperPosition> = HashMap::new();
     let mut paper_stats = PaperStats::default();
     let mut last_prices: HashMap<String, f64> = HashMap::new();
+    let mut fx_monitors: HashMap<String, FxMomentumMonitor> = HashMap::new();
+    for sym in ["frxXAUUSD", "frxXAGUSD", "frxEURUSD", "frxGBPUSD", "frxUSDJPY"] {
+        fx_monitors.insert(sym.to_string(), FxMomentumMonitor::new(sym, 60));
+    }
 
     let mut detectors: HashMap<String, CrashBoomDetector> = HashMap::new();
     detectors.insert(
@@ -120,7 +126,7 @@ async fn main() {
 
                 let (mut write, mut read) = ws_stream.split();
 
-                for sym in ["BOOM1000", "CRASH1000"] {
+                for sym in ["BOOM1000", "CRASH1000", "frxXAUUSD", "frxXAGUSD", "frxEURUSD", "frxGBPUSD", "frxUSDJPY"] {
                     let sub = json!({ "ticks": sym, "subscribe": 1 });
                     let _ = write.send(Message::Text(sub.to_string())).await;
                 }
@@ -144,6 +150,7 @@ async fn main() {
                                             &mut current_balance,
                                             &mut daily_start_balance,
                                             &mut detectors,
+                                            &mut fx_monitors,
                                             &mut open_contracts,
                                             &mut paper_positions,
                                             &mut paper_stats,
@@ -189,6 +196,7 @@ fn handle_message(
     current_balance: &mut f64,
     daily_start_balance: &mut Option<f64>,
     detectors: &mut HashMap<String, CrashBoomDetector>,
+    fx_monitors: &mut HashMap<String, FxMomentumMonitor>,
     open_contracts: &mut HashMap<String, i64>,
     paper_positions: &mut HashMap<String, PaperPosition>,
     paper_stats: &mut PaperStats,
@@ -242,6 +250,17 @@ fn handle_message(
                 return None;
             };
             last_prices.insert(sym.to_string(), quote);
+            if let Some(fx) = fx_monitors.get_mut(sym) {
+                if let Some((dir, z, price)) = fx.on_tick(quote) {
+                    let msg = format!(
+                        "<b>[FX/METAL SIGNAL] {}</b>\nDirection: <code>{}</code> | Price: <code>{:.5}</code> | Z: <code>{:.2}</code>",
+                        sym, dir, price, z
+                    );
+                    println!("[FX/METAL] {} | {} | price={:.5} | z={:.2}", sym, dir, price, z);
+                    if let Some(n) = tg { n.send_async(msg); }
+                }
+                return None;
+            }
             let detector = detectors.get_mut(sym)?;
             let sig = detector.on_tick(
                 quote,
