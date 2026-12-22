@@ -8,13 +8,19 @@ use std::env;
 use std::time::Duration;
 use telegram::TelegramNotifier;
 use tokio::time::{interval, sleep};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+};
+
+const DERIV_PUBLIC_WS: &str = "wss://api.derivws.com/trading/v1/options/ws/public";
 
 #[tokio::main]
 async fn main() {
-    let app_id = env::var("DERIV_APP_ID").unwrap_or_else(|_| "1089".to_string());
-    let token = env::var("DERIV_API_TOKEN").expect("Set DERIV_API_TOKEN in env");
-    let ws_url = format!("wss://ws.derivws.com/websockets/v3?app_id={}", app_id);
+    let initial_balance: f64 = env::var("VIRTUAL_BALANCE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1000.0);
 
     let tg = TelegramNotifier::from_env();
     if tg.is_some() {
@@ -23,8 +29,8 @@ async fn main() {
         println!("[TELEGRAM] Disabled (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable).");
     }
 
-    let mut daily_start_balance: Option<f64> = None;
-    let mut current_balance: f64 = 0.0;
+    let mut daily_start_balance: Option<f64> = Some(initial_balance);
+    let mut current_balance: f64 = initial_balance;
 
     let mut detectors: HashMap<String, CrashBoomDetector> = HashMap::new();
     detectors.insert(
@@ -36,20 +42,41 @@ async fn main() {
         CrashBoomDetector::new(CrashBoomConfig::crash_1000_default()),
     );
 
-    loop {
-        println!("[ENGINE] Connecting to Deriv WS...");
-        match connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
-                println!("[ENGINE] Connected.");
-                if let Some(ref notifier) = tg {
-                    notifier.send_async("<b>[ALPHA DESK v3]</b> Connected to Deriv WS (BOOM1000 / CRASH1000).".to_string());
-                }
-                let (mut write, mut read) = ws_stream.split();
+    let mut backoff_secs: u64 = 5;
 
-                let auth_msg = json!({ "authorize": token });
-                if write.send(Message::Text(auth_msg.to_string())).await.is_err() {
-                    continue;
+    loop {
+        println!("[ENGINE] Connecting to {} ...", DERIV_PUBLIC_WS);
+
+        let mut request = match DERIV_PUBLIC_WS.into_client_request() {
+            Ok(req) => req,
+            Err(e) => {
+                eprintln!("[ENGINE] Invalid WS request: {}", e);
+                sleep(Duration::from_secs(backoff_secs)).await;
+                continue;
+            }
+        };
+
+        let headers = request.headers_mut();
+        headers.insert("Origin", "https://app.deriv.com".parse().unwrap());
+        headers.insert(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                .parse()
+                .unwrap(),
+        );
+
+        match connect_async(request).await {
+            Ok((ws_stream, _)) => {
+                println!("[ENGINE] Connected to Deriv Public WS.");
+                backoff_secs = 5;
+
+                if let Some(ref notifier) = tg {
+                    notifier.send_async(
+                        "<b>[ALPHA DESK v3]</b> Connected to <code>api.derivws.com</code> public feed (BOOM1000 / CRASH1000).".to_string()
+                    );
                 }
+
+                let (mut write, mut read) = ws_stream.split();
 
                 for sym in ["BOOM1000", "CRASH1000"] {
                     let sub = json!({ "ticks": sym, "subscribe": 1 });
@@ -94,10 +121,13 @@ async fn main() {
                     }
                 }
             }
-            Err(e) => eprintln!("[ENGINE] Connect error: {}", e),
+            Err(e) => {
+                eprintln!("[ENGINE] Connect error: {} (retrying in {}s)", e, backoff_secs);
+            }
         }
 
-        sleep(Duration::from_secs(5)).await;
+        sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
     }
 }
 
@@ -110,13 +140,6 @@ fn handle_message(
 ) {
     let msg_type = v.get("msg_type").and_then(|t| t.as_str()).unwrap_or("");
     match msg_type {
-        "authorize" => {
-            if let Some(bal) = v.pointer("/authorize/balance").and_then(|b| b.as_f64()) {
-                *current_balance = bal;
-                let start = *daily_start_balance.get_or_insert(bal);
-                println!("[AUTH] Balance: ${:.2} | Start: ${:.2}", bal, start);
-            }
-        }
         "tick" => {
             if let (Some(sym), Some(quote)) = (
                 v.pointer("/tick/symbol").and_then(|s| s.as_str()),
@@ -156,6 +179,6 @@ fn handle_message(
         }
         "ping" => {}
         "error" => eprintln!("[DERIV ERROR] {:?}", v.get("error")),
-        _ => {}
+        _ => println!("[MSG: {}] {}", msg_type, v),
     }
 }
