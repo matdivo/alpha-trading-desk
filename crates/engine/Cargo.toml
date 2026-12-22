@@ -10,4 +10,5 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
+reqwest = { version = "0.13", features = ["json"] }
 alpha_core = { path = "../core" }

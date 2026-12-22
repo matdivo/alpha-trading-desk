@@ -1,9 +1,12 @@
+mod telegram;
+
 use alpha_core::{CrashBoomConfig, CrashBoomDetector, SignalAction};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::time::Duration;
+use telegram::TelegramNotifier;
 use tokio::time::{interval, sleep};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -12,6 +15,13 @@ async fn main() {
     let app_id = env::var("DERIV_APP_ID").unwrap_or_else(|_| "1089".to_string());
     let token = env::var("DERIV_API_TOKEN").expect("Set DERIV_API_TOKEN in env");
     let ws_url = format!("wss://ws.derivws.com/websockets/v3?app_id={}", app_id);
+
+    let tg = TelegramNotifier::from_env();
+    if tg.is_some() {
+        println!("[TELEGRAM] Alert bridge active.");
+    } else {
+        println!("[TELEGRAM] Disabled (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable).");
+    }
 
     let mut daily_start_balance: Option<f64> = None;
     let mut current_balance: f64 = 0.0;
@@ -31,6 +41,9 @@ async fn main() {
         match connect_async(&ws_url).await {
             Ok((ws_stream, _)) => {
                 println!("[ENGINE] Connected.");
+                if let Some(ref notifier) = tg {
+                    notifier.send_async("<b>[ALPHA DESK v3]</b> Connected to Deriv WS (BOOM1000 / CRASH1000).".to_string());
+                }
                 let (mut write, mut read) = ws_stream.split();
 
                 let auth_msg = json!({ "authorize": token });
@@ -63,6 +76,7 @@ async fn main() {
                                             &mut current_balance,
                                             &mut daily_start_balance,
                                             &mut detectors,
+                                            &tg,
                                         );
                                     }
                                 }
@@ -92,6 +106,7 @@ fn handle_message(
     current_balance: &mut f64,
     daily_start_balance: &mut Option<f64>,
     detectors: &mut HashMap<String, CrashBoomDetector>,
+    tg: &Option<TelegramNotifier>,
 ) {
     let msg_type = v.get("msg_type").and_then(|t| t.as_str()).unwrap_or("");
     match msg_type {
@@ -114,6 +129,15 @@ fn handle_message(
                         daily_start_balance.unwrap_or(*current_balance),
                     );
                     if sig.action != SignalAction::Hold {
+                        let msg = format!(
+                            "<b>[SIGNAL] {}</b>\nAction: <code>{:?}</code>\nStake: <b>${:.2}</b> | Z: <code>{:.2}</code> | Conf: <code>{:.0}%</code>\n{}",
+                            sig.symbol,
+                            sig.action,
+                            sig.stake_usd,
+                            sig.z_score,
+                            sig.confidence * 100.0,
+                            sig.reason
+                        );
                         println!(
                             "[SIGNAL] {} | {:?} | stake=${:.2} | z={:.2} | conf={:.2} | {}",
                             sig.symbol,
@@ -123,6 +147,9 @@ fn handle_message(
                             sig.confidence,
                             sig.reason
                         );
+                        if let Some(notifier) = tg {
+                            notifier.send_async(msg);
+                        }
                     }
                 }
             }
