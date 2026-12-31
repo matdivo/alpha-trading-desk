@@ -1,6 +1,4 @@
-node_modules/
-__pycache__/
-*.pyc
-*.db
+﻿/target
 .env
-init_project.js
+logs/
+data/*.csv
